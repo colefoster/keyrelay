@@ -14,23 +14,29 @@ the HTTP layer refuses every request that is not on ALLOWED, before any network 
   # then: register this as a stdio MCP server
   python3 integrations/gmail_drafts/server.py serve
 
-Standard library only, Python 3.9+. See docs/gmail-drafts.md.
+Standard library only, Python 3.9+, POSIX only (macOS, Linux). See docs/gmail-drafts.md.
 """
 
 import argparse
 import base64
+import email
+import email.policy
 import json
 import os
+import re
+import ssl
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
+from email.utils import getaddresses
 
 
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 DRAFTS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
-# The complete set of requests this process may make: (method, scheme://host/path).
+# The complete set of requests this process may make: (method, exact URL before any query).
 # drafts.send, messages.send, messages.list, drafts.get and everything else are absent.
 ALLOWED = frozenset({
     ("POST", TOKEN_URL),
@@ -39,11 +45,22 @@ ALLOWED = frozenset({
 })
 # Query parameters per allowed request; anything else is refused too.
 ALLOWED_QUERY = {("GET", DRAFTS_URL): {"maxResults"}}
+COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
 CREDENTIAL_FIELDS = ("client_id", "client_secret", "refresh_token")
 DEFAULT_CREDENTIALS = os.path.join(os.path.expanduser("~"), ".config", "keyrelay", "gmail-drafts.json")
 MAX_LIST = 50
 MAX_BODY = 200_000
+MAX_RECIPIENTS = 50
+MAX_ERROR = 300
+MAX_LINE = 1_048_576  # bytes per JSON-RPC line
+MAX_DEPTH = 32  # JSON nesting per line; real MCP messages need far less
 PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MESSAGE_HEADERS = ("to", "cc", "bcc", "subject", "content-type", "content-transfer-encoding", "mime-version")
+ADDR_SPEC = re.compile(r"[A-Za-z0-9.!#$%&'*+/^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\Z")
+# C0/C1 controls, DEL, and Unicode line/paragraph separators: never valid in a header argument.
+HEADER_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f  ]")
+QUERY_CHARS = re.compile(r"[A-Za-z0-9=&_.-]*\Z")
 
 
 class Refused(Exception):
@@ -53,36 +70,57 @@ class Refused(Exception):
 class GmailError(Exception):
     """A failed Google call, with a message that never contains a credential."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class ArgumentError(Exception):
+    """A tool argument the server rejects. Its message is safe to return to the agent."""
+
 
 def check_allowed(method, url):
-    parts = urllib.parse.urlsplit(url)
-    base = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-    key = (method.upper(), base)
-    if key not in ALLOWED or parts.fragment:
-        raise Refused("refused: %s %s is not on the drafts-only allowlist" % (method.upper(), parts.path or "/"))
-    extra = {name for name, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)} - ALLOWED_QUERY.get(key, set())
-    if extra:
-        raise Refused("refused: query parameter %s is not allowed on %s %s" % (sorted(extra)[0], key[0], parts.path))
+    # Compare exact strings: urlsplit silently drops tab, CR and LF, so it must not decide membership.
+    if not isinstance(method, str) or not isinstance(url, str) or HEADER_CONTROL.search(url) or " " in url or "#" in url:
+        raise Refused("refused: malformed request")
+    base, _, query = url.partition("?")
+    key = (method, base)
+    if key not in ALLOWED:
+        raise Refused("refused: %s %s is not on the drafts-only allowlist" % (method, urllib.parse.urlsplit(base).path or "/"))
+    if not query:
+        return
+    names = {name for name, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)}
+    if not QUERY_CHARS.match(query) or names - ALLOWED_QUERY.get(key, set()):
+        raise Refused("refused: query is not allowed on %s %s" % (method, urllib.parse.urlsplit(base).path))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def build_opener():
+    """HTTPS only, no proxies from the environment, no redirects, no file/ftp/data handlers."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(),
+                    urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+                    urllib.request.HTTPDefaultErrorHandler(), NoRedirect(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
 
 
 class Transport:
     """The only path to the network. Every request passes check_allowed first."""
 
     def __init__(self, opener=None, timeout=20):
-        # Redirects are refused too: a 3xx could otherwise reach an unlisted endpoint.
-        self.opener = opener or urllib.request.build_opener(NoRedirect)
+        self.opener = opener or build_opener()
         self.timeout = timeout
 
     def request(self, method, url, body=None, headers=None):
         check_allowed(method, url)
-        req = urllib.request.Request(url, data=body, headers=headers or {}, method=method.upper())
+        req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
         with self.opener.open(req, timeout=self.timeout) as response:
             return json.loads(response.read().decode() or "{}")
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class Gmail:
@@ -95,28 +133,45 @@ class Gmail:
         self.transport = transport or Transport()
 
     def scrub(self, text):
+        forms = set()
         for value in (*self._creds.values(), self._access):
             if value and len(value) >= 4:
-                text = text.replace(value, "[REDACTED]")
+                forms.update((value, urllib.parse.quote(value), urllib.parse.quote(value, safe=""),
+                              urllib.parse.quote_plus(value)))
+        for form in sorted(forms, key=len, reverse=True):
+            text = text.replace(form, "[REDACTED]")
         return text
+
+    def _fail(self, text, status=None):
+        # Scrub before truncating, so a secret cut at the boundary cannot survive as a prefix.
+        return GmailError(self.scrub(text)[:MAX_ERROR], status)
 
     def _call(self, method, url, body=None, headers=None):
         try:
-            return self.transport.request(method, url, body, headers)
+            data = self.transport.request(method, url, body, headers)
         except Refused:
             raise
         except urllib.error.HTTPError as exc:
-            raise GmailError(self.scrub("Google returned HTTP %d: %s" % (exc.code, google_message(exc)))) from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise GmailError(self.scrub("request failed: %s" % type(exc).__name__)) from None
+            try:
+                text = "Google returned HTTP %d: %s" % (exc.code, google_message(exc))
+            finally:
+                exc.close()
+            raise self._fail(text, exc.code) from None
+        except Exception as exc:
+            raise self._fail("request failed: %s" % type(exc).__name__) from None
+        if not isinstance(data, dict):
+            raise GmailError("Google returned an unexpected response")
+        return data
 
     def refresh(self):
+        """Mint an access token; returns the token response (without the token) for scope checks."""
         form = urllib.parse.urlencode({**self._creds, "grant_type": "refresh_token"}).encode()
         data = self._call("POST", TOKEN_URL, form, {"Content-Type": "application/x-www-form-urlencoded"})
         token = data.get("access_token")
         if not isinstance(token, str) or not token:
             raise GmailError("token endpoint returned no access token")
         self._access = token
+        return {key: value for key, value in data.items() if key not in ("access_token", "refresh_token", "id_token")}
 
     def api(self, method, url, payload=None):
         if self._access is None:
@@ -130,47 +185,99 @@ class Gmail:
             try:
                 return self._call(method, url, body, headers)
             except GmailError as exc:
-                if attempt == 1 and "HTTP 401" in str(exc):
+                if attempt == 1 and exc.status == 401:
                     self.refresh()  # expired access token: refresh once and retry
                     continue
                 raise
 
-    def create_draft(self, to, subject, body, cc=None, bcc=None, thread_id=None):
-        msg = EmailMessage()
-        for name, value in (("To", to), ("Cc", cc), ("Bcc", bcc), ("Subject", subject)):
-            if value:
-                msg[name] = value
-        msg.set_content(body)
-        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode().rstrip("=")
-        message = {"raw": raw}
-        if thread_id:
-            message["threadId"] = thread_id
-        draft = self.api("POST", DRAFTS_URL, {"message": message})
-        out = {"draft_id": draft.get("id"), "message_id": (draft.get("message") or {}).get("id")}
-        thread = (draft.get("message") or {}).get("threadId")
-        if thread:
-            out["thread_id"] = thread
+    def create_draft(self, to, subject, body, cc=None, bcc=None):
+        raw = build_message(to, subject, body, cc, bcc)
+        encoded = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        draft = self.api("POST", DRAFTS_URL, {"message": {"raw": encoded}})
+        message = draft.get("message") if isinstance(draft.get("message"), dict) else {}
+        out = {"draft_id": draft.get("id"), "message_id": message.get("id")}
+        if message.get("threadId"):
+            out["thread_id"] = message["threadId"]
         return out
 
     def list_drafts(self, max_results=10):
         data = self.api("GET", DRAFTS_URL + "?" + urllib.parse.urlencode({"maxResults": max_results}))
-        drafts = [
-            {"draft_id": d.get("id"), "message_id": (d.get("message") or {}).get("id"),
-             "thread_id": (d.get("message") or {}).get("threadId")}
-            for d in data.get("drafts") or []
-        ]
+        drafts = []
+        for d in data.get("drafts") or []:
+            if not isinstance(d, dict):
+                continue
+            message = d.get("message") if isinstance(d.get("message"), dict) else {}
+            drafts.append({"draft_id": d.get("id"), "message_id": message.get("id"), "thread_id": message.get("threadId")})
         return {"drafts": drafts, "count": len(drafts), "more": bool(data.get("nextPageToken"))}
 
 
 def google_message(exc):
     try:
         data = json.loads(exc.read().decode())
-    except (ValueError, OSError, UnicodeDecodeError):
-        return exc.reason or "error"
+    except Exception:
+        return str(exc.reason or "error")
+    if not isinstance(data, dict):
+        return "error"
     err = data.get("error")
     if isinstance(err, dict):
-        return str(err.get("message") or err.get("status") or "error")[:300]
-    return str(data.get("error_description") or err or "error")[:300]
+        return str(err.get("message") or err.get("status") or "error")
+    return str(data.get("error_description") or err or "error")
+
+
+# ---- message construction ----------------------------------------------------------------------
+
+def build_message(to, subject, body, cc=None, bcc=None):
+    """Return the RFC 5322 bytes of a plain-text draft, or raise ArgumentError."""
+    msg = EmailMessage()
+    for name, value in (("To", to), ("Cc", cc), ("Bcc", bcc), ("Subject", subject)):
+        if value:
+            msg[name] = value
+    msg.set_content(body)
+    raw = msg.as_bytes()
+    check_headers(raw)
+    return raw
+
+
+def check_headers(raw):
+    """Backstop against header injection however the email package renders the input."""
+    head, sep, _ = raw.partition(b"\n\n")
+    if not sep or b"\r" in head:
+        raise ArgumentError("message failed the header check")
+    seen = set()
+    for line in head.split(b"\n"):
+        if line[:1] in (b" ", b"\t") and seen:
+            continue  # folded continuation of the previous header
+        name, colon, _ = line.partition(b":")
+        name = name.decode("ascii", "replace").lower()
+        if not colon or name not in MESSAGE_HEADERS or name in seen:
+            raise ArgumentError("message failed the header check")
+        seen.add(name)
+    parsed = email.message_from_bytes(raw, policy=email.policy.default)
+    if parsed.is_multipart() or parsed.get_content_type() != "text/plain" or "content-type" not in seen:
+        raise ArgumentError("message failed the header check")
+
+
+def address_arg(args, name, required=False):
+    """Parse a comma-separated address list strictly and re-render it."""
+    value = text_arg(args, name, required)
+    if value is None:
+        return None
+    if ":" in value or ";" in value:
+        raise ArgumentError("%s: group syntax (':' or ';') is not allowed" % name)
+    pairs = getaddresses([value])
+    if len(pairs) > MAX_RECIPIENTS:
+        raise ArgumentError("%s: at most %d addresses" % (name, MAX_RECIPIENTS))
+    rendered = []
+    for display, addr in pairs:
+        if not ADDR_SPEC.match(addr):
+            raise ArgumentError("%s: invalid address" % name)
+        # Quote the display name ourselves: formataddr would emit an encoded-word for non-ASCII names.
+        quoted = display.replace("\\", "\\\\").replace('"', '\\"')
+        rendered.append('"%s" <%s>' % (quoted, addr) if display else addr)
+    # Every '@' must belong to a parsed address; otherwise the parser dropped or merged something.
+    if not rendered or value.count("@") != len(rendered):
+        raise ArgumentError("%s: invalid address list" % name)
+    return ", ".join(rendered)
 
 
 # ---- MCP tools ---------------------------------------------------------------------------------
@@ -187,7 +294,6 @@ TOOLS = [
                 "body": {"type": "string", "description": "Plain-text body."},
                 "cc": {"type": "string"},
                 "bcc": {"type": "string"},
-                "thread_id": {"type": "string", "description": "Gmail thread ID to attach the draft to."},
             },
             "required": ["to", "subject", "body"],
             "additionalProperties": False,
@@ -209,14 +315,17 @@ def text_arg(args, name, required=False, limit=2000):
     value = args.get(name)
     if value is None or value == "":
         if required:
-            raise ValueError("%s is required" % name)
+            raise ArgumentError("%s is required" % name)
         return None
     if not isinstance(value, str):
-        raise ValueError("%s must be a string" % name)
+        raise ArgumentError("%s must be a string" % name)
     if len(value) > limit:
-        raise ValueError("%s is too long" % name)
-    if name != "body" and ("\r" in value or "\n" in value):
-        raise ValueError("%s must be a single line" % name)
+        raise ArgumentError("%s is too long" % name)
+    if name != "body":
+        if HEADER_CONTROL.search(value):
+            raise ArgumentError("%s must be a single line without control characters" % name)
+        if "=?" in value:
+            raise ArgumentError("%s must not contain an encoded-word ('=?')" % name)
     return value
 
 
@@ -224,50 +333,64 @@ def call_tool(gmail, name, args):
     """Run one tool and return an MCP result. Errors are returned, never raised."""
     try:
         if not isinstance(args, dict):
-            raise ValueError("arguments must be an object")
+            raise ArgumentError("arguments must be an object")
         if name == "gmail_create_draft":
-            known = {"to", "subject", "body", "cc", "bcc", "thread_id"}
+            known = {"to", "subject", "body", "cc", "bcc"}
             if set(args) - known:
-                raise ValueError("unknown argument: " + sorted(set(args) - known)[0])
-            result = gmail().create_draft(
-                text_arg(args, "to", True), text_arg(args, "subject", True), text_arg(args, "body", True, MAX_BODY),
-                text_arg(args, "cc"), text_arg(args, "bcc"), text_arg(args, "thread_id", limit=100),
-            )
+                raise ArgumentError("unknown argument: " + sorted(set(args) - known)[0])
+            to, subject = address_arg(args, "to", True), text_arg(args, "subject", True)
+            body, cc, bcc = text_arg(args, "body", True, MAX_BODY), address_arg(args, "cc"), address_arg(args, "bcc")
+            build_message(to, subject, body, cc, bcc)  # validate before reading the grant
+            result = gmail().create_draft(to, subject, body, cc, bcc)
         elif name == "gmail_list_drafts":
             if set(args) - {"max"}:
-                raise ValueError("unknown argument: " + sorted(set(args) - {"max"})[0])
+                raise ArgumentError("unknown argument: " + sorted(set(args) - {"max"})[0])
             limit = args.get("max", 10)
             if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIST:
-                raise ValueError("max must be an integer from 1 to %d" % MAX_LIST)
+                raise ArgumentError("max must be an integer from 1 to %d" % MAX_LIST)
             result = gmail().list_drafts(limit)
         else:
-            raise ValueError("unknown tool: %s" % name)
+            raise ArgumentError("unknown tool")
         return {"content": [{"type": "text", "text": json.dumps(result)}], "structuredContent": result, "isError": False}
-    except (Refused, GmailError, ValueError) as exc:
+    except (Refused, GmailError, ArgumentError) as exc:
         message = str(exc)
     except Exception as exc:  # never let a traceback (or a value inside one) reach the agent
         message = "internal error: " + type(exc).__name__
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
+def rpc_error(msg_id, code, message):
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
+
+
 def handle(message, gmail):
     """Answer one JSON-RPC message; None for notifications."""
     method, msg_id = message.get("method"), message.get("id")
-    if msg_id is None:
+    if "id" not in message:
         return None
+    if isinstance(msg_id, bool) or not isinstance(msg_id, (str, int)) or not isinstance(method, str):
+        return rpc_error(None, -32600, "invalid request")
+    params = message.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return rpc_error(msg_id, -32602, "params must be an object")
     if method == "initialize":
-        version = (message.get("params") or {}).get("protocolVersion") or PROTOCOL_VERSION
+        requested = params.get("protocolVersion")
+        version = requested if requested in SUPPORTED_VERSIONS else PROTOCOL_VERSION
         result = {"protocolVersion": version, "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "keyrelay-gmail-drafts", "version": "0.1.0"}}
+                  "serverInfo": {"name": "keyrelay-gmail-drafts", "version": "0.2.0"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
-        params = message.get("params") or {}
-        result = call_tool(gmail, params.get("name"), params.get("arguments") or {})
+        name, args = params.get("name"), params.get("arguments")
+        if not isinstance(name, str):
+            return rpc_error(msg_id, -32602, "name must be a string")
+        result = call_tool(gmail, name, {} if args is None else args)
     else:
-        return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "method not found"}}
+        return rpc_error(msg_id, -32601, "method not found")
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
 
@@ -278,7 +401,7 @@ def lazy_gmail(path, transport=None):
     def get():
         if "gmail" not in state:
             try:
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     creds = json.load(f)
             except (OSError, ValueError):
                 raise GmailError("cannot read the credentials file; run the store step in docs/gmail-drafts.md") from None
@@ -289,46 +412,123 @@ def lazy_gmail(path, transport=None):
     return get
 
 
-def serve(path, stdin=sys.stdin, stdout=sys.stdout, transport=None):
+def _reject_constant(name):
+    raise ValueError("non-finite number")
+
+
+def _too_deep(text):
+    depth = 0
+    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', text):
+        token = match.group()
+        if token in "[{":
+            depth += 1
+            if depth > MAX_DEPTH:
+                return True
+        elif token in "]}":
+            depth -= 1
+    return False
+
+
+def read_lines(stream):
+    """Yield (text or None) per line; None marks a line that is oversized or not UTF-8."""
+    while True:
+        line = stream.readline(MAX_LINE + 1)
+        if not line:
+            return
+        if len(line) > MAX_LINE and line[-1:] not in ("\n", b"\n"):
+            while True:  # drain the rest of the oversized line
+                rest = stream.readline(MAX_LINE)
+                if not rest or rest[-1:] in ("\n", b"\n"):
+                    break
+            yield None
+            continue
+        if isinstance(line, bytes):
+            try:
+                line = line.decode("utf-8")
+            except UnicodeDecodeError:
+                yield None
+                continue
+        yield line
+
+
+def answer_line(line, gmail):
+    if line is None:
+        return rpc_error(None, -32700, "parse error")
+    if _too_deep(line):
+        return rpc_error(None, -32600, "invalid request: nested too deeply")
+    try:
+        message = json.loads(line, parse_constant=_reject_constant)
+    except ValueError:
+        return rpc_error(None, -32700, "parse error")
+    if not isinstance(message, dict):
+        return rpc_error(None, -32600, "invalid request")
+    try:
+        return handle(message, gmail)
+    except Exception:
+        msg_id = message.get("id")
+        return rpc_error(msg_id if isinstance(msg_id, (str, int)) and not isinstance(msg_id, bool) else None,
+                         -32603, "internal error")
+
+
+def serve(path, stdin=None, stdout=None, transport=None):
+    stdin = stdin if stdin is not None else sys.stdin.buffer
+    stdout = stdout if stdout is not None else sys.stdout
     gmail = lazy_gmail(path, transport)
-    for line in stdin:
-        if not line.strip():
+    for line in read_lines(stdin):
+        if line is not None and not line.strip():
             continue
         try:
-            message = json.loads(line)
-            response = handle(message, gmail) if isinstance(message, dict) else \
-                {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
-        except ValueError:
-            response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
+            response = answer_line(line, gmail)
+        except Exception:  # one bad line must never take the server down
+            response = rpc_error(None, -32603, "internal error")
         if response is not None:
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()
 
 
-def store(path, stdin=sys.stdin, transport=None):
-    """Save the grant Keyrelay passes on stdin, after checking it can mint an access token."""
+def store(path, stdin=None, transport=None):
+    """Save the grant Keyrelay passes on stdin, after checking it can mint a compose-only access token."""
+    stdin = stdin if stdin is not None else sys.stdin.buffer
+    line = stdin.readline(MAX_LINE)
     try:
-        creds = json.loads(stdin.readline())
+        creds = json.loads(line.decode("utf-8") if isinstance(line, bytes) else line)
     except ValueError:
         raise SystemExit("expected one JSON object on stdin (use keyrelay run --stdin --field ...)") from None
     if not isinstance(creds, dict):
         raise SystemExit("expected one JSON object on stdin")
-    creds = {name: (creds.get(name) or "").strip() for name in CREDENTIAL_FIELDS}
+    creds = {name: (creds.get(name) if isinstance(creds.get(name), str) else "").strip() for name in CREDENTIAL_FIELDS}
+    if os.path.islink(path):
+        raise SystemExit("not saved: %s is a symlink; refusing to write through it" % path)
+    if os.path.lexists(path):
+        raise SystemExit("not saved: %s already exists; delete it first to replace the grant" % path)
     try:
-        Gmail(creds, transport).refresh()
+        token_info = Gmail(creds, transport).refresh()
     except (GmailError, Refused) as exc:
         raise SystemExit("not saved: " + str(exc)) from None
-    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    scope = token_info.get("scope")
+    if not isinstance(scope, str) or set(scope.split()) != {COMPOSE_SCOPE}:
+        raise SystemExit("not saved: the grant's scope must be exactly %s (got %s)"
+                         % (COMPOSE_SCOPE, str(scope)[:200] if scope else "none"))
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".gmail-drafts-", suffix=".tmp", dir=directory)  # mode 0600
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        raise SystemExit("not saved: %s already exists; delete it first to replace the grant" % path) from None
-    with open(fd, "w") as f:
-        json.dump(creds, f)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(creds, f)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, path)  # atomic, and fails rather than replacing or following an existing path
+        except FileExistsError:
+            raise SystemExit("not saved: %s already exists; delete it first to replace the grant" % path) from None
+    finally:
+        os.unlink(tmp)
     print("Gmail drafts grant saved to", path)  # the outcome only, never a value
 
 
 def main(argv=None):
+    if os.name != "posix":
+        raise SystemExit("gmail drafts server supports POSIX systems only (macOS, Linux)")
     parser = argparse.ArgumentParser(description="Drafts-only Gmail MCP server.")
     parser.add_argument("command", choices=("serve", "store"))
     parser.add_argument("--credentials", default=os.environ.get("GMAIL_DRAFTS_CREDENTIALS", DEFAULT_CREDENTIALS),

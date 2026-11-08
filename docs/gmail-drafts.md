@@ -3,7 +3,8 @@
 Agents get capabilities, not tokens. [`integrations/gmail_drafts/server.py`](../integrations/gmail_drafts/server.py)
 is a local MCP server that holds a Google OAuth grant and gives an agent exactly two tools:
 
-- `gmail_create_draft(to, subject, body, cc?, bcc?, thread_id?)` creates a plain-text draft.
+- `gmail_create_draft(to, subject, body, cc?, bcc?)` creates a plain-text draft. It can't reply into an existing
+  thread.
 - `gmail_list_drafts(max?)` lists recent drafts by draft, message, and thread ID.
 
 You review and send drafts yourself in Gmail. Google has no drafts-only scope: `gmail.compose`, the narrowest scope
@@ -17,9 +18,16 @@ allowlist of three requests, and anything else is refused before it reaches the 
 | `GET` | `https://gmail.googleapis.com/gmail/v1/users/me/drafts` | `drafts.list` (only `maxResults`) |
 
 `drafts.send`, `messages.send`, reading mail, and deleting or editing drafts aren't on the list. Redirects aren't
-followed. Credentials never come from tool arguments, and tool results and errors never contain them.
+followed, and proxy settings from the environment are ignored. Credentials never come from tool arguments, and
+tool results and errors never contain them.
 
-Standard library only, Python 3.9+. This prototype is untested against the live Gmail API.
+Header arguments (`to`, `cc`, `bcc`, `subject`) are single-line plain text. The server rejects RFC 2047
+encoded-words (`=?`), address groups (`:` or `;`), and control characters, and re-renders each address list. After
+building the message, it checks that the only headers are `To`, `Cc`, `Bcc`, `Subject`, `Content-Type`,
+`Content-Transfer-Encoding`, and `MIME-Version`, each at most once, and that the message is a single `text/plain`
+part. Non-ASCII text is still allowed; the server encodes it itself.
+
+Standard library only, Python 3.9+, macOS or Linux. This prototype is untested against the live Gmail API.
 
 ## 1. Create a Google OAuth client
 
@@ -57,9 +65,11 @@ npx keyrelay run --stdin \
   -- python3 integrations/gmail_drafts/server.py store
 ```
 
-Open the link and enter the three values. The `store` step checks that the grant can mint an access token, then
-writes it to `~/.config/keyrelay/gmail-drafts.json` with mode `0600`. It prints only the path. It refuses to
-overwrite an existing grant; delete the file first to replace it. Use `--credentials PATH` (after `store`) or the
+Open the link and enter the three values. The `store` step checks that the grant can mint an access token and that
+the token's scope is exactly `gmail.compose`; a grant that also carries `https://mail.google.com/` or any other
+scope is refused. It then writes the grant to `~/.config/keyrelay/gmail-drafts.json` with mode `0600`, atomically,
+and prints only the path. It refuses to overwrite an existing grant or write through a symlink; delete the file
+first to replace it. Use `--credentials PATH` (after `store`) or the
 `GMAIL_DRAFTS_CREDENTIALS` environment variable for another location. Then close the Playground tab.
 
 The MCP server refers to the grant only by that path. Agents never receive it as an argument.
@@ -109,6 +119,8 @@ error that points here.
   `permissions.deny` rule for `Read(~/.config/keyrelay/**)`. A deny rule doesn't stop a shell command.
 - **Drafts can still do harm.** A draft can include anything the agent writes, addressed to anyone. You send it, so
   read it first. Creating drafts consumes no send quota and notifies no one.
+- **Drafts start new threads.** The prototype has no `thread_id` argument: Gmail threads a reply only when its
+  `In-Reply-To`, `References`, and subject match, and the server deliberately doesn't let agents set those headers.
 - **Listing shows IDs only.** Reading a draft's contents needs `drafts.get`, which this prototype doesn't allow.
 - **Revoke the grant** at [Google Account permissions](https://myaccount.google.com/permissions), then delete the
   grant file.
@@ -120,5 +132,8 @@ python3 -m unittest tests.test_gmail_drafts
 ```
 
 The tests use a mocked Google API and a sentinel token. They check that send and other unlisted requests are refused
-before the network, that the server lists only the two tools, that tokens never appear in tool results or errors,
-and that draft creation and listing work against the mock. No live Google calls are made.
+before the network, that header arguments can't add headers or MIME parts, that malformed JSON-RPC input gets an
+error without stopping the server, that tokens never appear in tool results or errors, that `store` accepts only a
+compose-scoped grant, and that draft creation and listing work against the mock. Run them on the oldest supported
+Python (macOS `/usr/bin/python3` is 3.9) as well as a current one: the email package's header handling differs
+between versions. No live Google calls are made.

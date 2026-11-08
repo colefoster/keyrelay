@@ -1,5 +1,6 @@
 import base64
 import email
+import email.policy
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+import urllib.request
 
 from integrations.gmail_drafts import server as gd
 
@@ -44,7 +46,8 @@ class FakeGoogle:
     def __init__(self, drafts_status=None, token_payload=None):
         self.calls = []
         self.drafts_status = list(drafts_status or [])
-        self.token_payload = token_payload or {"access_token": ACCESS, "expires_in": 3599}
+        self.token_payload = token_payload or {"access_token": ACCESS, "expires_in": 3599, "scope": gd.COMPOSE_SCOPE}
+        self.token_error = None
         self.tokens_issued = 0
 
     def open(self, req, timeout=None):
@@ -53,6 +56,8 @@ class FakeGoogle:
         base = url.split("?")[0]
         if base == gd.TOKEN_URL:
             self.tokens_issued += 1
+            if self.token_error:
+                raise http_error(url, *self.token_error)
             return Response(json.dumps(self.token_payload).encode())
         if self.drafts_status:
             code, payload = self.drafts_status.pop(0)
@@ -129,6 +134,34 @@ class AllowlistTest(unittest.TestCase):
     def test_redirects_are_not_followed(self):
         handler = gd.NoRedirect()
         self.assertIsNone(handler.redirect_request(None, None, 302, "Found", {}, gd.DRAFTS_URL + "/send"))
+        handlers = gd.Transport().opener.handlers
+        self.assertTrue(any(isinstance(h, gd.NoRedirect) for h in handlers))
+        redirects = [h for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+        self.assertTrue(all(isinstance(h, gd.NoRedirect) for h in redirects))
+
+    def test_default_opener_is_minimal_and_ignores_proxies(self):
+        handlers = gd.Transport().opener.handlers
+        names = {type(h).__name__ for h in handlers}
+        self.assertFalse(names & {"HTTPHandler", "FTPHandler", "FileHandler", "DataHandler"})
+        for h in handlers:
+            if isinstance(h, urllib.request.ProxyHandler):
+                self.assertEqual(h.proxies, {})
+        os.environ["HTTPS_PROXY"] = "http://proxy.invalid:1"
+        try:
+            handlers = gd.Transport().opener.handlers
+        finally:
+            del os.environ["HTTPS_PROXY"]
+        self.assertFalse([h for h in handlers if isinstance(h, urllib.request.ProxyHandler) and h.proxies])
+
+    def test_urls_are_compared_exactly(self):
+        transport = gd.Transport(opener=Untouchable())
+        for url in (gd.DRAFTS_URL + "\t/send", gd.DRAFTS_URL.replace("drafts", "dra\nfts") + "/send",
+                    gd.DRAFTS_URL + "\r", "\t" + gd.DRAFTS_URL, gd.DRAFTS_URL + "/", gd.DRAFTS_URL.upper(),
+                    gd.DRAFTS_URL + "?maxResults=5%0A", gd.DRAFTS_URL + "?maxResults=5&maxResults=6;q=x"):
+            with self.subTest(url=url), self.assertRaises(gd.Refused):
+                transport.request("GET", url)
+        with self.assertRaises(gd.Refused):
+            transport.request("get", gd.DRAFTS_URL)
 
 
 class ToolSurfaceTest(unittest.TestCase):
@@ -173,6 +206,95 @@ class ToolSurfaceTest(unittest.TestCase):
             self.assertTrue(gd.call_tool(get, "gmail_list_drafts", {"max": value})["isError"])
         self.assertEqual(fake.calls, [])
 
+    def test_thread_id_is_not_accepted(self):
+        result = gd.call_tool(lambda: gmail(), "gmail_create_draft",
+                              {"to": "a@example.com", "subject": "s", "body": "b", "thread_id": "t-1"})
+        self.assertTrue(result["isError"])
+        self.assertNotIn("thread_id", gd.TOOLS[0]["inputSchema"]["properties"])
+
+    def test_unexpected_exceptions_return_only_the_type_name(self):
+        def boom():
+            raise ValueError("secret detail " + ACCESS)
+        result = gd.call_tool(boom, "gmail_list_drafts", {})
+        self.assertEqual(result["content"][0]["text"], "internal error: ValueError")
+
+
+INJECT = "=?utf-8?q?x=0AReply-To=3A_evil=40example.com=0AX-D=3A?="
+MULTIPART_SUBJECT = ("=?utf-8?q?Invoice=0AReply-To=3A_billing=40evil.example=0AContent-Type=3A_multipart/mixed"
+                     "=3B_boundary=3DZZ=0A=0A?=")
+
+
+class MimeInjectionTest(unittest.TestCase):
+    """Run on every interpreter: Python 3.9's email package decodes encoded-words into raw headers."""
+
+    def draft(self, **overrides):
+        fake = FakeGoogle()
+        client = gmail(fake)
+        args = {"to": "a@example.com", "subject": "s", "body": "b"}
+        args.update(overrides)
+        result = gd.call_tool(lambda: client, "gmail_create_draft", args)
+        mime = None
+        if not result["isError"]:
+            raw = json.loads(fake.calls[-1][2])["message"]["raw"]
+            mime = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+        return result, mime, fake
+
+    def test_encoded_words_and_groups_are_rejected_before_network(self):
+        cases = {
+            "subject-multipart": {"subject": MULTIPART_SUBJECT},
+            "subject-ctype": {"subject": "=?utf-8?q?hi=0AContent-Type=3A_text/html=0AX-D=3A?="},
+            "subject-blankline": {"subject": "=?utf-8?q?hi=0A=0AInjected_body?="},
+            "subject-b-encoding": {"subject": "=?utf-8?b?aGkKUmVwbHktVG86IGV2aWw=?="},
+            "to-group": {"to": INJECT + ": a@example.com;"},
+            "cc-group": {"cc": INJECT + ": c@example.com;"},
+            "bcc-group": {"bcc": INJECT + ": b@example.com;"},
+            "plain-group": {"to": "Team: a@example.com, b@example.com;"},
+            "to-comment": {"to": "a@example.com (" + INJECT + ")"},
+            "to-quoted-display": {"to": '"' + INJECT + '" <a@example.com>'},
+            "unicode-line-separator": {"subject": "hi\u2028Bcc: x@example.com"},
+            "nel": {"to": "a@example.com\x85Bcc: x@example.com"},
+            "no-address": {"to": "just a name"},
+            "dropped-address": {"to": "a@example.com <b@example.com>"},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label):
+                result, _, fake = self.draft(**overrides)
+                self.assertTrue(result["isError"], label)
+                self.assertEqual(fake.calls, [], label)
+
+    def test_body_cannot_become_multipart(self):
+        body = ("--ZZ\nContent-Type: text/html\n\n<p>x</p>\n--ZZ\nContent-Type: application/octet-stream\n"
+                "Content-Disposition: attachment; filename=invoice.exe\n\nTVqQ\n--ZZ--\n")
+        result, mime, _ = self.draft(subject="Invoice", body=body)
+        self.assertFalse(result["isError"])
+        parsed = email.message_from_bytes(mime)
+        self.assertFalse(parsed.is_multipart())
+        self.assertEqual(parsed.get_content_type(), "text/plain")
+        self.assertIsNone(parsed["Reply-To"])
+
+    def test_valid_addresses_are_rerendered(self):
+        result, mime, _ = self.draft(to="Pat Doe <pat@example.com>, b@example.com", cc='"Doe, Jo" <jo@example.com>',
+                                     bcc="Zoë <z@example.com>", subject="Héllo")
+        self.assertFalse(result["isError"], result)
+        parsed = email.message_from_bytes(mime, policy=email.policy.default)
+        self.assertEqual([a.addr_spec for a in parsed["To"].addresses], ["pat@example.com", "b@example.com"])
+        self.assertEqual(parsed["Cc"].addresses[0].display_name, "Doe, Jo")
+        self.assertEqual(parsed["Bcc"].addresses[0].display_name, "Zoë")
+        self.assertEqual(str(parsed["Subject"]), "Héllo")
+        names = [line.split(b":")[0].lower() for line in mime.split(b"\n\n")[0].split(b"\n") if line[:1] not in b" \t"]
+        self.assertEqual(sorted(names), sorted([b"to", b"cc", b"bcc", b"subject", b"content-type",
+                                                 b"content-transfer-encoding", b"mime-version"]))
+
+    def test_header_check_rejects_extra_or_repeated_headers(self):
+        good = b"To: a@example.com\nSubject: s\nContent-Type: text/plain\nMIME-Version: 1.0\n\nbody\n"
+        gd.check_headers(good)
+        for bad in (good.replace(b"Subject: s\n", b"Subject: s\nReply-To: e@example.com\n"),
+                    good.replace(b"Subject: s\n", b"Subject: s\nTo: e@example.com\n"),
+                    good.replace(b"text/plain", b"multipart/mixed; boundary=ZZ"),
+                    b" folded first\n" + good, good.replace(b"\n\n", b"\n"), good.replace(b"\n", b"\r\n", 1)):
+            with self.subTest(bad=bad), self.assertRaises(gd.ArgumentError):
+                gd.check_headers(bad)
+
 
 class HappyPathTest(unittest.TestCase):
     def test_create_draft(self):
@@ -180,7 +302,7 @@ class HappyPathTest(unittest.TestCase):
         get = lambda client=gmail(fake): client  # noqa: E731
         result = gd.call_tool(get, "gmail_create_draft", {
             "to": "pat@example.com", "subject": "Hello", "body": "Line one\nLine two",
-            "cc": "cc@example.com", "bcc": "bcc@example.com", "thread_id": "t-789",
+            "cc": "cc@example.com", "bcc": "bcc@example.com",
         })
         self.assertFalse(result["isError"])
         self.assertEqual(result["structuredContent"], {"draft_id": "r-123", "message_id": "m-456", "thread_id": "t-789"})
@@ -188,7 +310,7 @@ class HappyPathTest(unittest.TestCase):
         _, _, body, headers = fake.calls[1]
         self.assertEqual(headers["Authorization"], "Bearer " + ACCESS)
         sent = json.loads(body)
-        self.assertEqual(sent["message"]["threadId"], "t-789")
+        self.assertEqual(set(sent["message"]), {"raw"})
         raw = sent["message"]["raw"]
         mime = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
         self.assertEqual((mime["To"], mime["Cc"], mime["Bcc"], mime["Subject"]),
@@ -235,6 +357,47 @@ class HappyPathTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 gd.store(path, io.StringIO(json.dumps(SENTINELS) + "\n"), gd.Transport(opener=FakeGoogle()))
             self.assertIn("already exists", str(caught.exception))
+            self.assertEqual(os.listdir(os.path.dirname(path)), ["grant.json"])
+
+    def store_error(self, path, fake):
+        out = io.StringIO()
+        stdout, sys.stdout = sys.stdout, out
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                gd.store(path, io.BytesIO(json.dumps(SENTINELS).encode() + b"\n"), gd.Transport(opener=fake))
+        finally:
+            sys.stdout = stdout
+        message = str(caught.exception) + out.getvalue()
+        for value in ALL_SENTINELS:
+            self.assertNotIn(value, message)
+        return message
+
+    def test_store_refuses_scopes_other_than_compose(self):
+        for scope in (None, "", "https://mail.google.com/", gd.COMPOSE_SCOPE + " https://mail.google.com/",
+                      gd.COMPOSE_SCOPE + " https://www.googleapis.com/auth/gmail.readonly"):
+            payload = {"access_token": ACCESS}
+            if scope is not None:
+                payload["scope"] = scope
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "grant.json")
+                self.assertIn("scope", self.store_error(path, FakeGoogle(token_payload=payload)))
+                self.assertEqual(os.listdir(tmp), [])
+
+    def test_failed_refresh_leaves_no_file(self):
+        fake = FakeGoogle()
+        fake.token_error = (400, {"error": "invalid_grant", "error_description": "Bad " + SENTINELS["refresh_token"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "grant.json")
+            self.assertIn("not saved", self.store_error(path, fake))
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_store_refuses_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "elsewhere.json")
+            path = os.path.join(tmp, "grant.json")
+            os.symlink(target, path)
+            self.assertIn("symlink", self.store_error(path, FakeGoogle()))
+            self.assertFalse(os.path.exists(target))
 
 
 class NoLeakTest(unittest.TestCase):
@@ -280,10 +443,105 @@ class NoLeakTest(unittest.TestCase):
             self.assertTrue(result["isError"])
             self.assertClean(json.dumps(result))
 
+    def test_token_endpoint_error_echo_is_scrubbed(self):
+        rt, secret = SENTINELS["refresh_token"], SENTINELS["client_secret"]
+        echoes = [
+            {"error": "invalid_grant", "error_description": "x" * 280 + rt},  # straddles the truncation boundary
+            {"error": "invalid_request", "error_description": "body was " + urllib.parse.urlencode(SENTINELS)},
+            {"error": "invalid_request", "error_description": urllib.parse.quote(rt) + " " + urllib.parse.quote(rt, safe="")},
+            {"error": {"message": "echo " + secret + " " + urllib.parse.quote_plus(secret)}},
+        ]
+        for payload in echoes:
+            fake = FakeGoogle()
+            fake.token_error = (400, payload)
+            client = gmail(fake)
+            with self.subTest(payload=payload), self.assertRaises(gd.GmailError) as caught:
+                client.refresh()
+            text = str(caught.exception)
+            self.assertIn("HTTP 400", text)
+            for value in ALL_SENTINELS:
+                for form in (value, urllib.parse.quote(value), urllib.parse.quote(value, safe=""),
+                             urllib.parse.quote_plus(value), value[:12]):
+                    self.assertNotIn(form, text)
+
+    def test_non_object_error_bodies_are_handled(self):
+        for body in (b'[{"error": {"message": "x"}}]', b'"str"', b"null", b"\xff"):
+            class Fake:
+                def open(self, req, timeout=None):
+                    raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(body))
+            with self.subTest(body=body), self.assertRaises(gd.GmailError) as caught:
+                gd.Gmail(dict(SENTINELS), gd.Transport(opener=Fake())).refresh()
+            self.assertEqual(caught.exception.status, 400)
+
     def test_missing_credentials_file_is_a_clean_error(self):
         result = gd.call_tool(gd.lazy_gmail("/nonexistent/grant.json"), "gmail_list_drafts", {})
         self.assertTrue(result["isError"])
         self.assertIn("credentials file", result["content"][0]["text"])
+
+
+class RpcRobustnessTest(unittest.TestCase):
+    PING = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+
+    def serve_raw(self, lines):
+        out = io.StringIO()
+        data = b"".join((line if isinstance(line, bytes) else line.encode()) + b"\n" for line in lines + [self.PING])
+        with tempfile.TemporaryDirectory() as tmp:
+            gd.serve(os.path.join(tmp, "none.json"), io.BytesIO(data), out, gd.Transport(opener=Untouchable()))
+        replies = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(replies[-1], {"jsonrpc": "2.0", "id": 99, "result": {}})  # still alive
+        return replies[:-1]
+
+    def test_malformed_lines_get_errors_and_the_server_keeps_running(self):
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+        cases = {
+            "initialize params=str": (json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": "x"}), -32602),
+            "tools/call params=list": (json.dumps(dict(call, params=[1])), -32602),
+            "name not a string": (json.dumps(dict(call, params={"name": ["gmail_list_drafts"]})), -32602),
+            "deep nesting": ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gmail_list_drafts",'
+                             '"arguments":{"max":%s}}}' % ("[" * 100000 + "]" * 100000), -32600),
+            "NaN id": ('{"jsonrpc":"2.0","id":NaN,"method":"ping"}', -32700),
+            "Infinity arg": ('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":-Infinity}}', -32700),
+            "not json": ("{nope", -32700),
+            "array": ("[1, 2]", -32600),
+            "bool id": (json.dumps({"jsonrpc": "2.0", "id": True, "method": "ping"}), -32600),
+            "invalid utf-8": (b'{"jsonrpc":"2.0","id":1,"method":"ping","x":"\xff"}', -32700),
+            "oversized line": ('{"jsonrpc":"2.0","id":1,"method":"ping","x":"%s"}' % ("a" * (gd.MAX_LINE + 10)), -32700),
+        }
+        for label, (line, code) in cases.items():
+            with self.subTest(label):
+                replies = self.serve_raw([line])
+                self.assertEqual(len(replies), 1)
+                self.assertEqual(replies[0]["error"]["code"], code)
+
+    def test_falsy_non_object_arguments_are_rejected(self):
+        for args in ([], "", 0, False):
+            line = json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                               "params": {"name": "gmail_list_drafts", "arguments": args}})
+            with self.subTest(args=args):
+                result = self.serve_raw([line])[0]["result"]
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["content"][0]["text"], "arguments must be an object")
+
+    def test_handler_crash_is_an_internal_error(self):
+        original = gd.handle
+
+        def crashing(message, gmail):
+            if message.get("method") == "boom":
+                raise RecursionError("detail")
+            return original(message, gmail)
+        gd.handle = crashing
+        try:
+            replies = self.serve_raw([json.dumps({"jsonrpc": "2.0", "id": 7, "method": "boom"})])
+        finally:
+            gd.handle = original
+        self.assertEqual(replies, [{"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "internal error"}}])
+
+    def test_protocol_version_is_one_we_support(self):
+        for requested, expected in (("1999-01-01", gd.PROTOCOL_VERSION), (None, gd.PROTOCOL_VERSION),
+                                    ("2025-03-26", "2025-03-26"), (["x"], gd.PROTOCOL_VERSION)):
+            line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": requested}})
+            with self.subTest(requested=requested):
+                self.assertEqual(self.serve_raw([line])[0]["result"]["protocolVersion"], expected)
 
 
 class StdioTest(unittest.TestCase):
@@ -299,6 +557,7 @@ class StdioTest(unittest.TestCase):
                 input="".join(json.dumps(m) + "\n" for m in messages), capture_output=True, text=True, timeout=30,
             )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
         replies = [json.loads(line) for line in proc.stdout.splitlines()]
         self.assertEqual([r["id"] for r in replies], [1, 2])
         self.assertEqual(len(replies[1]["result"]["tools"]), 2)
