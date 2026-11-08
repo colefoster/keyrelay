@@ -38,8 +38,12 @@ Protect against:
    `/localapi/v0/whois`, which returns `Node` and `UserProfile`. Request headers are never used for
    identity.
 2. **Allowlist.** The peer is allowed only when `UserProfile.LoginName` is in
-   `KEYRELAY_ELICIT_ALLOW_LOGINS`, the node has no tags, and, if `KEYRELAY_ELICIT_ALLOW_NODES` is
-   set, `Node.StableID` is in that list. Tagged devices are rejected because a tagged device has no
+   `KEYRELAY_ELICIT_ALLOW_LOGINS`, the node has no tags, and `Node.StableID` is in
+   `KEYRELAY_ELICIT_ALLOW_NODES`, which is required and non-empty. A login alone would admit any
+   untagged node on Cole's login, such as another household phone signed in as Cole, or a PC the
+   broker machine can reach over ssh. List only the specific device StableIDs that should open
+   the form (for example the phone). Get them from `tailscale status --json` (`Self.ID` and
+   `Peer[*].ID`). Tagged devices are rejected because a tagged device has no
    user identity.
 3. **The broker's own node is denied.** whois of a connection from the Mac to its own 100.x
    address names the Mac's untagged node and Cole's login, so the allowlist alone would let a
@@ -47,7 +51,7 @@ Protect against:
    StableID, even if it is in `KEYRELAY_ELICIT_ALLOW_NODES`. Verified live on 2026-11-07: GET and
    POST from this Mac to its own address return 403 with Cole's login allowlisted.
 4. **Fail closed.** A whois error, timeout, missing CLI, unparseable output, a missing user or node,
-   or a resolver exception returns 403. Tailnet mode with no allowlisted login, a bind address
+   or a resolver exception returns 403. Tailnet mode with no allowlisted login, no allowlisted node, a bind address
    outside the Tailnet range, a bind that fails, or a bind address that isn't this node's returns
    `misconfigured` and the CLI fallback. It never falls back to an ungated form.
 5. **Node pinning.** The first allowed node to load or submit a form owns that request. Requests
@@ -63,9 +67,10 @@ Protect against:
    when the call ends, and removes its own request. A link can't outlive the tool call that
    created it. Concurrent tool calls in one session share the request table, so while two calls
    are open either server accepts either request ID; identity and pinning still apply.
-8. **Stalls can't wedge the call.** Handlers time out idle sockets after 10 seconds, the gated
-   handler reads the submission body before taking the broker lock, and the tool waits at most
-   one second for the lock per poll. Cancel and expiry still return a result and stop the server.
+8. **Stalls can't wedge the call.** Handlers time out idle sockets after 10 seconds. Both the local and gated
+   handlers read a POST body before taking the broker lock and give it 10 seconds in total, so a
+   one-byte drip can't hold the lock. The tool waits at most one second for the lock when it opens
+   a request or polls (a busy lock on open returns `misconfigured` with the CLI fallback). Cancel and expiry still return a result and stop the server.
 9. **Outcome only.** The tool returns `{outcome, reference, elicitationId}`, plus
    `fake_value_matched` in this probe. The submitter's identity and rejected attempts are not
    reported to the agent.
@@ -90,7 +95,7 @@ Whois uses the WireGuard-authenticated peer address directly and needs no Serve 
 ## What it does not protect against
 
 - **Cole's own devices.** Any device that whois attributes to an allowlisted login can open the
-  form first and claim the pin, unless `KEYRELAY_ELICIT_ALLOW_NODES` limits which nodes may use it.
+  form first and claim the pin, if it is on the node allowlist.
   A stolen, unlocked phone is Cole.
 - **Same-user processes on the broker machine reading memory.** The broker's node is refused over
   HTTP, but a same-user process can still read the MCP server's memory. This is the same limit as
@@ -109,7 +114,7 @@ Whois uses the WireGuard-authenticated peer address directly and needs no Serve 
 | --- | --- |
 | `KEYRELAY_ELICIT_BIND` | This machine's Tailscale IPv4 address. If unset, the form is local-only on `127.0.0.1`. |
 | `KEYRELAY_ELICIT_ALLOW_LOGINS` | Comma-separated Tailscale logins. Required in Tailnet mode. |
-| `KEYRELAY_ELICIT_ALLOW_NODES` | Optional comma-separated node `StableID`s. |
+| `KEYRELAY_ELICIT_ALLOW_NODES` | Comma-separated device `StableID`s allowed to open the form. Required in Tailnet mode; empty or missing is a misconfiguration (CLI fallback). The broker machine is always denied, so list another device such as the phone. |
 | `KEYRELAY_TAILSCALE_BIN` | Optional path to the tailscale CLI. Default: `/Applications/Tailscale.app/Contents/MacOS/Tailscale` if present, else `tailscale` on `PATH`. The `/usr/local/bin/tailscale` shim crashes on macOS. |
 
 Clients without URL elicitation, and clients that decline it, still get the `npx keyrelay run` CLI

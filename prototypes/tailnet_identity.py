@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 import urllib.parse
 from collections import namedtuple
 
@@ -109,7 +110,38 @@ def tailnet_address(value):
 
 # A stalled client may hold a handler this long; route() reads the body under keyrelay.lock.
 SOCKET_TIMEOUT = 10
+BODY_DEADLINE = 10  # total seconds to receive a body; the socket timeout alone resets on every byte
 PIN_FETCH_SITES = (None, "none", "same-origin")
+
+
+def buffer_body(handler):
+    """Read the request body now, outside keyrelay.lock, within BODY_DEADLINE in total.
+
+    Returns False for a bad length, a short read, or a client too slow (a one-byte drip
+    defeats the per-recv socket timeout). On success handler.rfile replays the body."""
+    try:
+        size = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        return False
+    if not 0 < size <= keyrelay.MAX_BODY:
+        return False
+    deadline = time.monotonic() + BODY_DEADLINE
+    chunks, got = [], 0
+    try:
+        while got < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            handler.connection.settimeout(min(remaining, handler.timeout or SOCKET_TIMEOUT))
+            chunk = handler.rfile.read1(size - got)
+            if not chunk:
+                return False
+            chunks.append(chunk)
+            got += len(chunk)
+    except OSError:
+        return False
+    handler.rfile = io.BytesIO(b"".join(chunks))
+    return True
 
 
 def gated_handler(policy, resolve, authority, denied_nodes=()):
@@ -147,8 +179,8 @@ def gated_handler(policy, resolve, authority, denied_nodes=()):
                 return False
             if not isinstance(identity, Identity) or not policy.allows(identity) or identity.node in denied_nodes:
                 return False
-            if submit and not self.buffer_body():
-                return False
+            if submit and not buffer_body(self):
+                raise ConnectionAbortedError  # drop the client quietly; handle() swallows it
             with keyrelay.lock:
                 item = keyrelay.pending.get(parts[1])
                 if item is None:
@@ -159,20 +191,6 @@ def gated_handler(policy, resolve, authority, denied_nodes=()):
                         return False
                     item["node"] = identity.node
                 return item["node"] == identity.node
-
-        def buffer_body(self):
-            """Read the body now, outside keyrelay.lock, so a slow client can't stall the broker."""
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                return False
-            if not 0 < size <= keyrelay.MAX_BODY:
-                return False
-            body = self.rfile.read(size)  # bounded by the socket timeout
-            if len(body) != size:
-                return False
-            self.rfile = io.BytesIO(body)
-            return True
 
     return Gated
 

@@ -248,9 +248,26 @@ class PolicyAndConfigTest(unittest.TestCase):
             self.assertEqual(probe.handoff("call")["outcome"], "misconfigured")
             send.assert_not_called()
 
+    def test_tailnet_mode_without_node_allowlist_fails_closed(self):
+        for nodes in (None, "", " , "):
+            env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com"}
+            if nodes is not None:
+                env["KEYRELAY_ELICIT_ALLOW_NODES"] = nodes
+            run = Mock(side_effect=AssertionError("tailscale must not run"))
+            with patch.dict("os.environ", env), patch.dict(probe.state, {"caps": {"elicitation": {"url": {}}}}), \
+                    patch.object(probe, "send") as send, patch.object(subprocess, "run", run), \
+                    patch.object(ti, "serve", Mock(side_effect=AssertionError("must not serve"))):
+                if nodes is None:
+                    os.environ.pop("KEYRELAY_ELICIT_ALLOW_NODES", None)
+                result = probe.handoff("call")
+                self.assertEqual(result["outcome"], "misconfigured")
+                self.assertIn("npx keyrelay run", result["fallback"])
+                send.assert_not_called()
+
     def test_unbindable_address_fails_closed(self):
         # In range but not an address of this machine: bind() raises OSError before any tailscale call.
-        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com"}
+        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com",
+               "KEYRELAY_ELICIT_ALLOW_NODES": "nPHONE1CNTRL"}
         run = Mock(side_effect=AssertionError("tailscale must not run"))
         with patch.dict("os.environ", env), patch.dict(probe.state, {"caps": {"elicitation": {"url": {}}}}), \
                 patch.object(probe, "send") as send, patch.object(subprocess, "run", run):
@@ -258,7 +275,8 @@ class PolicyAndConfigTest(unittest.TestCase):
             send.assert_not_called()
 
     def test_configured_broker_uses_resolved_binary(self):
-        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com"}
+        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com",
+               "KEYRELAY_ELICIT_ALLOW_NODES": "nPHONE1CNTRL"}
         seen = []
 
         def fake_serve(policy, resolve, bind, self_node):
@@ -277,6 +295,70 @@ class PolicyAndConfigTest(unittest.TestCase):
         with patch.dict("os.environ", env), patch.dict(probe.state, {"caps": {"elicitation": {"url": {}}}}), \
                 patch.object(probe, "send") as send:
             result = probe.handoff("call")
+            self.assertEqual(result["outcome"], "misconfigured")
+            self.assertIn("npx keyrelay run", result["fallback"])
+            send.assert_not_called()
+
+
+class SlowDripLocalTest(unittest.TestCase):
+    """Local mode: a slowly dripped POST body must not hold keyrelay.lock or wedge the next call."""
+
+    def test_slow_drip_cannot_wedge_next_call(self):
+        sent = queue.Queue()
+        accepted = {"elicitation": {"url": {}}}
+        with patch.dict(probe.state, {"caps": accepted}), patch.object(probe, "send", sent.put), \
+                patch.dict("os.environ", {"KEYRELAY_PROBE_TTL": "3"}), \
+                patch.object(probe.LocalHandler, "timeout", 2), patch.object(ti, "BODY_DEADLINE", 2):
+            out1 = {}
+            t1 = threading.Thread(target=lambda: out1.update(probe.handoff("c1")), daemon=True)
+            t1.start()
+            msg1 = sent.get(timeout=5)
+            port = int(msg1["params"]["url"].split(":")[2].split("/")[0])
+            s = socket.create_connection(("127.0.0.1", port))
+            self.addCleanup(s.close)
+            s.sendall(("POST /api/requests HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n"
+                       "Content-Length: 60\r\n\r\n" % port).encode())
+            stop = threading.Event()
+
+            def drip():
+                for _ in range(60):
+                    if stop.wait(0.5):
+                        return
+                    try:
+                        s.sendall(b" ")
+                    except OSError:
+                        return
+            threading.Thread(target=drip, daemon=True).start()
+            self.addCleanup(stop.set)
+            time.sleep(0.5)
+            self.assertFalse(keyrelay.lock.locked(), "body must be read before taking keyrelay.lock")
+            slot = probe.waiters[msg1["id"]]
+            slot[1] = {"id": msg1["id"], "result": {"action": "accept"}}
+            slot[0].set()
+            t1.join(10)
+            self.assertEqual(out1.get("outcome"), "expired")
+
+            while not sent.empty():
+                sent.get()
+            out2 = {}
+            t2 = threading.Thread(target=lambda: out2.update(probe.handoff("c2")), daemon=True)
+            t2.start()
+            msg2 = sent.get(timeout=4)  # blocked in open_request() before the fix
+            self.assertEqual(msg2["method"], "elicitation/create")
+            probe.waiters[msg2["id"]][1] = {"id": msg2["id"], "result": {"action": "decline"}}
+            probe.waiters[msg2["id"]][0].set()
+            t2.join(5)
+
+    def test_open_request_lock_wait_is_bounded(self):
+        with patch.dict(probe.state, {"caps": {"elicitation": {"url": {}}}}), \
+                patch.object(probe, "send") as send, patch.object(probe, "LOCK_WAIT", 0.2):
+            keyrelay.lock.acquire()
+            try:
+                start = time.monotonic()
+                result = probe.handoff("call")
+                self.assertLess(time.monotonic() - start, 3)
+            finally:
+                keyrelay.lock.release()
             self.assertEqual(result["outcome"], "misconfigured")
             self.assertIn("npx keyrelay run", result["fallback"])
             send.assert_not_called()

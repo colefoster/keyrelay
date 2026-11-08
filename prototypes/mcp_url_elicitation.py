@@ -25,8 +25,8 @@ Env: KEYRELAY_PROBE_LOG=path appends the client's initialize capabilities as JSO
 
 Tailnet mode (docs/elicitation-identity.md): KEYRELAY_ELICIT_BIND=<this machine's 100.x address>
 serves the form there instead of on 127.0.0.1, and only to a peer that `tailscale whois` attributes
-to a login in KEYRELAY_ELICIT_ALLOW_LOGINS (comma-separated, required) and, if set, a node StableID
-in KEYRELAY_ELICIT_ALLOW_NODES. The broker's own node is always refused, so open the link on
+to a login in KEYRELAY_ELICIT_ALLOW_LOGINS (comma-separated, required) and a node StableID in
+KEYRELAY_ELICIT_ALLOW_NODES (comma-separated, required). The broker's own node is always refused, so open the link on
 another device. KEYRELAY_TAILSCALE_BIN overrides the tailscale CLI (default: the macOS app
 binary, else PATH). Misconfiguration fails closed to the CLI fallback.
 """
@@ -92,6 +92,12 @@ class LocalHandler(keyrelay.handler_factory()):
         except OSError:
             pass  # stalled client timed out
 
+    def do_POST(self):
+        # keyrelay's route() reads the body under keyrelay.lock; buffer it first, as the gated handler does.
+        if self.authorized() and not tailnet_identity.buffer_body(self):
+            raise ConnectionAbortedError  # drop the client quietly; handle() swallows it
+        return self.route()
+
 
 def local_broker():
     server = keyrelay.ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
@@ -106,8 +112,11 @@ def configured_broker():
     bind = os.environ.get("KEYRELAY_ELICIT_BIND")
     if not bind:
         return local_broker()
-    policy = tailnet_identity.Policy(os.environ.get("KEYRELAY_ELICIT_ALLOW_LOGINS", "").split(","),
-                                     os.environ.get("KEYRELAY_ELICIT_ALLOW_NODES", "").split(","))
+    nodes = [n.strip() for n in os.environ.get("KEYRELAY_ELICIT_ALLOW_NODES", "").split(",") if n.strip()]
+    if not nodes:
+        # A login alone admits every untagged node on it (another phone, a PC reachable from the broker).
+        raise ValueError("KEYRELAY_ELICIT_ALLOW_NODES is required in Tailnet mode")
+    policy = tailnet_identity.Policy(os.environ.get("KEYRELAY_ELICIT_ALLOW_LOGINS", "").split(","), nodes)
     resolve = tailnet_identity.TailscaleWhois()  # binary from tailnet_identity.tailscale_binary()
     return tailnet_identity.serve(policy, resolve, bind, resolve.self_node)
 
@@ -115,12 +124,16 @@ def configured_broker():
 def open_request(ttl):
     """Create the request in-process: no create/claim API is reachable over HTTP in Tailnet mode."""
     request_id = secrets.token_urlsafe(18)
-    with keyrelay.lock:
+    if not keyrelay.lock.acquire(timeout=LOCK_WAIT):
+        raise TimeoutError("keyrelay.lock is busy")
+    try:
         keyrelay.pending[request_id] = {
             "token": secrets.token_urlsafe(32), "secret": None, "status": "waiting",
             "expires": time.monotonic() + ttl, "fields": [], "target": "FAKE_TOKEN",
             "command": "(MCP probe: the value is checked against the fake and discarded; no command runs)",
             "note": "Keyrelay URL-elicitation probe. Enter " + FAKE_VALUE + " only. Never enter a real secret here."}
+    finally:
+        keyrelay.lock.release()
     return request_id
 
 
@@ -155,7 +168,10 @@ def handoff(call_id, broker=configured_broker):
         return {"outcome": "misconfigured", "fallback": FALLBACK}
     request_id = None
     try:
-        request_id = open_request(ttl)
+        try:
+            request_id = open_request(ttl)
+        except TimeoutError:
+            return {"outcome": "misconfigured", "fallback": FALLBACK}
         deadline = time.monotonic() + ttl
         # elicitationId is separate from the broker request id: the URL is the only capability.
         elicitation_id = secrets.token_urlsafe(12)
