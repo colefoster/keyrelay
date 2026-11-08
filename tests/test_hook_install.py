@@ -91,6 +91,14 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(run(self.path, "--uninstall", "--apply").returncode, 0)
         self.assertEqual(self.read(), original)
 
+    def test_backups_never_overwritten(self):
+        self.write({"a": 1})
+        run(self.path, "--apply")
+        run(self.path, "--uninstall", "--apply")
+        backups = sorted(self.path.parent.glob("settings.json.keyrelay-bak-*"))
+        self.assertEqual(len(backups), 2)
+        self.assertIn({"a": 1}, [json.loads(b.read_text()) for b in backups])
+
     def test_uninstall_on_clean_file_is_noop(self):
         self.write({"a": 1})
         self.assertEqual(run(self.path, "--uninstall", "--apply").returncode, 0)

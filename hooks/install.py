@@ -133,6 +133,10 @@ def main(argv=None):
         return 0
     if os.path.exists(path):
         backup = "%s.keyrelay-bak-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+        n = 1
+        while os.path.exists(backup):  # never overwrite an earlier backup
+            n += 1
+            backup = "%s.keyrelay-bak-%s-%d" % (path, time.strftime("%Y%m%d-%H%M%S"), n)
         shutil.copy2(path, backup)
         print("Backup: %s" % backup)
     else:
