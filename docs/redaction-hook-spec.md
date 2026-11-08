@@ -1,6 +1,6 @@
 # Keyrelay redaction hook — draft specification
 
-Status: prototype, not installed or released. Checked against the
+Status: prototype, not released. `hooks/install.py` installs it only on request. Checked against the
 [Claude Code hooks reference](https://code.claude.com/docs/en/hooks.md) on
 2026-10-29. See [prior art](../PRIOR_ART.md) and [release gaps](../NOTES.md).
 
@@ -27,12 +27,18 @@ This prototype adds defense in depth; it does not repair an earlier disclosure.
 ## Files and runtime
 
 - `hooks/redact_secrets.py`: Python 3.9+ standard library, synchronous command hook.
+  POSIX only (`fork`, `select`).
+- `hooks/install.py`: dry-run-by-default installer that merges or removes the entries.
 - `hooks/claude-settings.example.json`: inert settings fragment, for manual review.
+  It equals the installer's output with a placeholder path (a test enforces this).
 - `tests/secret_corpus.py`: deterministic invented positives and negatives.
 - `tests/test_redaction_hook.py`: detector and JSON-contract tests, offline.
 
-Reads exactly one UTF-8 JSON object from stdin. Writes either nothing (clean event)
-or one JSON decision to stdout, exiting 0 so Claude Code parses it. It creates no
+Reads exactly one UTF-8 JSON object from stdin (an input over 4 MiB is drained to
+EOF and rejected, so the host never sees a broken pipe). Writes either nothing
+(clean event) or one JSON decision to stdout, exiting 0 so Claude Code parses it.
+It exits 1 only if stdout cannot be written within a second; the installed wrapper
+then discards any partial output and prints its fallback. It creates no
 files, calls no network services, forks only a copy of itself (no other programs), reads no environment
 credentials, and never opens `transcript_path`. Input exists transiently in memory;
 Python cannot guarantee memory erasure. Diagnostics contain no value fragments,
@@ -113,9 +119,19 @@ a PostToolUse crash, timeout, or non-JSON stdout passes the raw result through.
 So the hook never relies on the host: a forked worker does all parsing and
 scanning under a 3-second budget, and the parent converts any worker exception,
 overrun, missing output, or non-JSON output into the fixed rejection, always
-exiting 0. The installed command is wrapped as
-`python3 -I hook --event E || printf '<FAILSAFE JSON>'` so an interpreter that
-cannot start still prints `continue: false`. A stop ends only the current turn;
+exiting 0. The worker writes only to its pipe (its stdout is `/dev/null`), and only
+the original process prints, so stdout never carries two objects. The installed
+command is wrapped as
+
+```sh
+out=$(python3 -I hook --event E) || out='<fallback>'; [ -z "$out" ] || printf '%s\n' "$out" # keyrelay-hook:E
+```
+
+Capturing stdout means the host sees exactly one complete object or nothing: the
+hook's own output, or, if the interpreter cannot start or the hook exits non-zero
+after a partial write, the fallback `reject(E, ERROR)`. For PostToolUse that has
+`continue: false`; for UserPromptSubmit it blocks with `suppressOriginalPrompt`.
+Capture adds about 0.5 s for a 12 MB replacement, inside the 5 s host timeout. A stop ends only the current turn;
 the raw result remains in the session, and continuing it sends that result to
 the model, so `stopReason` tells the user to start a new session. See
 [the live test](live-hook-test.md). Unsupported client versions, hook disabling,
@@ -132,7 +148,7 @@ and host-level timeouts can still bypass protection.
 | Stripe | `sk`/`rk`, `live`/`test`, plus 24–200 alphanumeric characters; publishable `pk` keys pass |
 | Slack | Common `xox*` token and `xapp` app-token layouts |
 | PEM | PKCS#8, RSA, EC, DSA, OpenSSH, encrypted private-key blocks; unmatched begin consumes the rest of the string |
-| Generic | Explicit secret-named assignment/property, 24–512 token characters, Shannon entropy ≥4 bits/character |
+| Generic | Explicit secret-named assignment/property (including `--api-key=` style flags and an assignment nested in another value, `X=a=API_KEY=`), 24–512 token characters, Shannon entropy ≥4 bits/character |
 
 Provider rules require token boundaries. Generic matching requires names such as
 `API_KEY`, `SERVICE_AUTH_TOKEN`, `CLIENT_SECRET`, `AWS_SECRET_ACCESS_KEY`, or
@@ -167,7 +183,8 @@ exact echoes of submitted values; transformed values remain outside that promise
 
 ## Manual installation — user action only
 
-Nothing in this change installs a hook. For a later synthetic-only evaluation:
+`hooks/install.py` automates steps 3, 4, and 6 below (dry run by default; see the
+README). For a manual, synthetic-only evaluation:
 
 1. Run `python3 -m unittest discover -s tests -p 'test_redaction_hook.py'` from
    this checkout. Python 3.9+ is enough; no dependencies or provider access.
@@ -176,7 +193,8 @@ Nothing in this change installs a hook. For a later synthetic-only evaluation:
    an older build recognizes them; no minimum supported build is verified here.
 3. Review `hooks/claude-settings.example.json`. Replace both absolute-path
    placeholders. Quote the interpreter/script paths inside each JSON command if
-   they contain spaces. Use a trusted absolute Python path if needed.
+   they contain spaces. Prefer a trusted absolute Python path
+   (`install.py --python PATH` does this).
 4. Manually merge the `hooks` entries into the desired project's
    `.claude/settings.local.json` (or user settings), preserving existing hooks.
    Keep the commands synchronous. Do not put this example in an auto-loaded

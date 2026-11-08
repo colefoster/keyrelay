@@ -74,9 +74,16 @@ python3 hooks/install.py --apply            # merge it in (timestamped backup fi
 python3 hooks/install.py --uninstall --apply  # remove only Keyrelay's entries
 ```
 
-`--settings PATH` targets another file. The hook is referenced in place, so keep the
-checkout where it is. Re-running is safe, and invalid JSON is never overwritten. Restart
-Claude Code afterwards. Read the limitations below first.
+`--settings PATH` targets another file; `--python /abs/path/python3` pins the interpreter
+(recommended; the default is `python3` from the host's `PATH`). Output lists only the hook
+entries added or removed, never other settings content. The hook is referenced in place,
+so keep the checkout where it is. Re-running is safe, and invalid JSON is never
+overwritten. Writes are atomic and keep the file's permissions; a symlinked settings file
+is updated at its target. The newest three `settings.json.keyrelay-bak-*` backups are
+kept, with the original's permissions. Entries are recognised by a
+`# keyrelay-hook:EVENT` marker (or this checkout's script path), so other hooks that
+happen to be named `redact_secrets.py` are left alone. POSIX only. Restart Claude Code
+afterwards. Read the limitations below first.
 
 ### Draft Claude Code secret hook
 

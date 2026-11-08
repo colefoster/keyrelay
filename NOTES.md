@@ -1,7 +1,8 @@
 # xp-54q draft notes
 
-No hook was installed; no settings, credentials, or existing transcripts were
-read or modified. No release, push, upload, paid API call, or public service.
+This draft installs nothing by itself. `hooks/install.py` (dry run by default) edits
+a settings file only with `--apply`. No credentials or existing transcripts are read.
+No release, push, upload, paid API call, or public service.
 
 ## Unverified / limitations
 
@@ -35,9 +36,11 @@ read or modified. No release, push, upload, paid API call, or public service.
    credentials out at the source using Keyrelay, or change the host's persistence
    boundary. Hooks alone cannot satisfy that claim.
 3. Live test done once on Claude Code 2.1.319 (see `docs/live-hook-test.md`): prompt
-   block, Bash/Read replacement, and UserPromptSubmit failure blocking work; PostToolUse
-   crash/timeout fails open and oversized output is persisted raw. Still open: MCP
-   results, parallel hooks, version gate. Original item: pin and test an actual Claude Code version, without live credentials or LLM
+   block, Bash/Read replacement, and UserPromptSubmit failure blocking work. The
+   first run found PostToolUse crash/timeout fails open; that is superseded by the
+   fail-closed re-test (forked worker, shell fallback) on the same host, which also
+   covered MCP results. Oversized output is still persisted raw by the host. Still
+   open: parallel hooks, version gate. Original item: pin and test an actual Claude Code version, without live credentials or LLM
    charges: validate Bash, Read, other built-ins, MCP text/structured results,
    output schemas, parallel hooks, invalid/oversized inputs, timeout/crash paths,
    and the on-disk artifacts. Establish an explicit version compatibility gate.
@@ -65,3 +68,7 @@ cases, 26 named negative cases, and 400 additional generated hex/hash negatives.
 The sandbox denied existing loopback test brokers; the successful full run used
 `nice -n 15 lockf /tmp/sp_heavy.lock python3 -m unittest discover -s tests` with
 loopback permissions. No production Claude Code session was exercised.
+
+After the hook/installer security review (2026-11-07): the full suite (81 tests)
+passed on Python 3.9.6 and 3.15.2. The review fixes were tested offline only;
+the new capture wrapper was not re-run in a live Claude Code session.

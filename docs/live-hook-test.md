@@ -63,7 +63,9 @@ Changes under test:
   rejection: `decision: block`, `continue: false`, and a `stopReason` that says to start
   a new session. Bad arguments print a universal `FAILSAFE` object. The hook always exits 0.
 - `install.py` writes `python3 -I <hook> --event E || printf '%s\n' '<FAILSAFE JSON>'`,
-  so a missing interpreter or any non-zero exit still prints a decision.
+  so a missing interpreter or any non-zero exit still prints a decision. (Since replaced
+  by a wrapper that captures the hook's stdout and prints one complete object; see the
+  spec. The new wrapper was tested offline, not re-run live.)
 
 Faults were injected through a temp harness that imports the real hook and patches its
 worker (`compute` raises; `compute` sleeps 30 s; worker `serialize` returns non-JSON),
@@ -93,8 +95,10 @@ crash or timeout from the hook process itself.
   result to the model; `stopReason` now tells the user to start a new session instead.
 - **The host can still time the hook out** (e.g. a stalled machine longer than 5 s) and
   then fails open. The 3 s budget makes this unlikely, not impossible.
-- **Non-JSON stdout with exit 0 passes through.** The hook writes its decision once at
-  the end, so it cannot emit partial JSON short of being killed mid-write.
+- **Non-JSON stdout with exit 0 passes through.** A security review later found two
+  ways the hook could still emit invalid JSON (a forked worker escaping into `main`,
+  and a partial write followed by the `||` fallback). Both are fixed and tested
+  offline; the host-side parsing rule itself is unchanged.
 - **Large tool output is persisted unredacted** (case e). Claude Code writes outputs above
   its inline limit to `~/.claude/projects/<proj>/<session>/tool-results/*.txt` from the
   original result, before or regardless of `updatedToolOutput`, and gives the model the

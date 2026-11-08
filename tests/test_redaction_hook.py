@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -51,6 +53,27 @@ class DetectionTest(unittest.TestCase):
                       "${SERVICE_API_KEY}", "x" * 48):
             response = {"token": value}
             self.assertEqual(hook.redact_json(response), (response, False))
+
+    def test_flag_and_chained_assignments(self):
+        value = invented(40)
+        for template in ("--api-key={}", "-api_key={}", "run --token={} now", "X=abc=API_KEY={}",
+                         "a=b=c=d=SERVICE_AUTH_TOKEN={}", "--client-secret='{}'"):
+            with self.subTest(template=template):
+                text = template.format(value)
+                self.assertEqual({kind for _, _, kind in hook.findings(text)}, {"secret-assignment"})
+                safe, changed = hook.redact_text(text)
+                self.assertTrue(changed)
+                self.assertNotIn(value, safe)
+        for text in ("--api-key=${SERVICE_API_KEY}", "--request-id=" + value,
+                     "X=abc=API_KEY=" + invented(40, "0123456789abcdef"), "--api-key"):
+            with self.subTest(negative=text):
+                self.assertEqual(hook.findings(text), [])
+
+    def test_chained_assignment_runs_stay_linear(self):
+        start = time.monotonic()
+        hook.findings("a=" * 200000 + invented(40))
+        hook.findings("=".join(invented(30, seed=n) for n in range(2000)))
+        self.assertLess(time.monotonic() - start, 2)
 
     def test_many_values_are_all_removed(self):
         secret = "ghp_" + invented(36)
@@ -274,7 +297,7 @@ class FailClosedTest(unittest.TestCase):
                     child = subprocess.run(["sh", "-c", broken], input=b"{}",
                                            capture_output=True, timeout=5)
                     self.assertEqual(child.returncode, 0)
-                    self.assertEqual(json.loads(child.stdout), hook.FAILSAFE)
+                    self.assertEqual(json.loads(child.stdout), hook.reject(event, hook.ERROR))
             secret = "ghp_" + invented(36)
             payload = json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash",
                                   "tool_response": {"stdout": secret}}).encode()
@@ -284,6 +307,130 @@ class FailClosedTest(unittest.TestCase):
                 self.assertIn("updatedToolOutput", json.loads(child.stdout)["hookSpecificOutput"])
                 self.assertNotIn(secret.encode(), child.stdout)
 
+
+
+def harness(body):
+    """Write a script that imports this checkout's hook, applies a fault, and runs main."""
+    handle = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+    handle.write("import os, sys\nsys.path.insert(0, %r)\nimport redact_secrets as hook\n%s\n"
+                 "sys.exit(hook.main(sys.argv[1:]))\n" % (str(ROOT / "hooks"), body))
+    handle.close()
+    return handle.name
+
+
+PARTIAL_THEN = """
+real_write, calls = os.write, []
+def write(fd, data):
+    if fd == 1:
+        calls.append(1)
+        if len(calls) == 1:
+            return real_write(fd, bytes(data[:100]))
+        raise %s
+    return real_write(fd, data)
+os.write = write
+"""
+EAGAIN_ONCE = """
+real_write, calls = os.write, []
+def write(fd, data):
+    if fd == 1:
+        calls.append(1)
+        if len(calls) == 1:
+            return real_write(fd, bytes(data[:100]))
+        if len(calls) == 2:
+            raise BlockingIOError(35, "again")
+    return real_write(fd, data)
+os.write = write
+"""
+CHILD_RAISES = """
+def run_child(event, fd):
+    raise KeyboardInterrupt
+hook.run_child = run_child
+"""
+
+
+class SingleObjectTest(unittest.TestCase):
+    """Host-visible stdout must be exactly one JSON object (or empty): anything else
+    is treated as success and lets a PostToolUse result through."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "hooks"))
+        try:
+            import install
+        finally:
+            sys.path.pop(0)
+        self.install = install
+        self.payload = json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                                   "tool_response": {"stdout": "ghp_" + invented(36)}}).encode()
+
+    def harness(self, body):
+        path = harness(body)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def run_sh(self, command, raw=None):
+        return subprocess.run(["sh", "-c", command], input=self.payload if raw is None else raw,
+                              capture_output=True, timeout=10)
+
+    def test_worker_escaping_after_fork_prints_once(self):
+        script = self.harness(CHILD_RAISES)
+        for argv in ([sys.executable, script, "--event", "PostToolUse"],
+                     ["sh", "-c", self.install.command_for("PostToolUse", sys.executable, script)]):
+            child = subprocess.run(argv, input=self.payload, capture_output=True, timeout=10)
+            self.assertEqual(child.returncode, 0)
+            self.assertEqual(json.loads(child.stdout), hook.reject("PostToolUse", hook.ERROR))
+
+    def test_eagain_after_partial_write_completes_the_object(self):
+        script = self.harness(EAGAIN_ONCE)
+        child = subprocess.run([sys.executable, script, "--event", "PostToolUse"],
+                               input=self.payload, capture_output=True, timeout=10)
+        self.assertEqual(child.returncode, 0)
+        self.assertIn("updatedToolOutput", json.loads(child.stdout)["hookSpecificOutput"])
+
+    def test_failed_partial_write_yields_only_the_fallback(self):
+        script = self.harness(PARTIAL_THEN % "BrokenPipeError(32, 'pipe')")
+        for event in hook.EVENTS:
+            with self.subTest(event=event):
+                child = self.run_sh(self.install.command_for(event, sys.executable, script),
+                                    raw=b"not json")
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual(json.loads(child.stdout), hook.reject(event, hook.ERROR))
+
+    def test_stdout_stuck_on_eagain_gives_up_in_time(self):
+        script = self.harness(PARTIAL_THEN % "BlockingIOError(35, 'again')")
+        start = time.monotonic()
+        child = self.run_sh(self.install.command_for("PostToolUse", sys.executable, script),
+                            raw=b"not json")
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertEqual(child.returncode, 0)
+        self.assertEqual(json.loads(child.stdout), hook.reject("PostToolUse", hook.ERROR))
+
+    def test_wrapper_passes_clean_events_through_silently(self):
+        clean = json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                            "tool_response": {"stdout": "safe"}}).encode()
+        child = self.run_sh(self.install.command_for("PostToolUse", sys.executable), raw=clean)
+        self.assertEqual((child.returncode, child.stdout), (0, b""))
+
+    def test_oversized_input_is_drained_before_reply(self):
+        child = subprocess.Popen([sys.executable, str(ROOT / "hooks/redact_secrets.py"),
+                                  "--event", "PostToolUse"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        errors = []
+
+        def feed():
+            try:
+                child.stdin.write(b" " * (hook.MAX_INPUT_BYTES + (8 << 20)))
+                child.stdin.close()
+            except OSError as exc:
+                errors.append(exc)
+
+        writer = threading.Thread(target=feed)
+        writer.start()
+        with child.stdout, child.stderr:
+            out = child.stdout.read()
+        writer.join(10)
+        child.wait(10)
+        self.assertEqual(errors, [])
+        self.assertIs(json.loads(out)["continue"], False)
 
 if __name__ == "__main__":
     unittest.main()

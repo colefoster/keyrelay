@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Draft Claude Code command hook. No network, credential storage, or logging."""
+"""Draft Claude Code command hook. No network, credential storage, or logging.
+
+POSIX only (fork, select). Writes at most one JSON object to stdout and exits 0,
+or exits 1 without a decision only when stdout itself cannot be written, so the
+installed shell wrapper (install.py) discards any partial output and prints its
+event-specific fallback instead.
+"""
 
 import argparse
 from collections import Counter
@@ -27,12 +33,14 @@ ERROR = "Keyrelay hook could not safely inspect this event. Stop and inspect the
 # lets the raw result through. So the hook must always print a decision itself, and
 # finish well inside the 5 s host timeout.
 BUDGET_SECONDS = 3.0
+# Then at most this long to hand the decision to a slow (non-blocking) stdout.
+WRITE_SECONDS = 1.0
 # A stop only ends the current turn: the raw result stays in the transcript and the
 # model reads it if the session is continued or resumed (seen live on 2.1.319).
 STOP = ERROR + (" The tool result was not inspected and is still in the session "
                 "transcript; start a new session instead of continuing this one.")
-# Valid for any event when the event itself is unknown. install.py's shell fallback
-# prints the same object if the interpreter cannot start.
+# Valid for any event; used only when the event itself is unknown (bad arguments).
+# install.py's shell fallback prints the event-specific reject(event, ERROR) instead.
 FAILSAFE = {"continue": False, "stopReason": STOP, "decision": "block", "reason": ERROR}
 
 
@@ -55,8 +63,9 @@ RULES = (
     )),
 )
 ASSIGNMENT = re.compile(
-    r"(?<![\w.-])(?P<name>[A-Za-z_][A-Za-z0-9_.-]{0,80})[\"']?\s*[:=]\s*"
-    # Unbounded so long runs don't backtrack past the 5 s hook timeout (fail-open);
+    # Optional leading dashes catch CLI flags such as --api-key=VALUE.
+    r"(?<![\w.-])-{0,2}(?P<name>[A-Za-z_][A-Za-z0-9_.-]{0,80})[\"']?\s*[:=]\s*"
+    # Unbounded so long runs don't backtrack past the 3 s budget (a forced rejection);
     # secret_assignment enforces the 512 cap through TOKEN_VALUE.
     r"[\"']?(?P<value>[A-Za-z0-9_+/=.\-]{24,})(?![A-Za-z0-9_+/=.\-])"
 )
@@ -79,13 +88,25 @@ def secret_assignment(name, value):
             and entropy(value) >= 4.0)
 
 
+# A non-secret assignment's value can hide a secret one (X=abc=API_KEY=VALUE, since
+# the value class includes '='). Rescan such values, a bounded number of levels deep
+# so long a=a=a=... runs stay linear.
+NESTED_ASSIGNMENT_DEPTH = 4
+
+
+def assignments(text, pos=0, endpos=None, depth=0):
+    for match in ASSIGNMENT.finditer(text, pos, len(text) if endpos is None else endpos):
+        value = match.group("value")
+        if secret_assignment(match.group("name"), value):
+            yield match.span("value")
+        elif depth < NESTED_ASSIGNMENT_DEPTH and "=" in value:
+            yield from assignments(text, match.start("value"), match.end("value"), depth + 1)
+
+
 def findings(text):
     """Return offsets and fixed rule names, never copies or fingerprints of secrets."""
     found = [(m.start(), m.end(), kind) for kind, rule in RULES for m in rule.finditer(text)]
-    for match in ASSIGNMENT.finditer(text):
-        value = match.group("value")
-        if secret_assignment(match.group("name"), value):
-            found.append((*match.span("value"), "secret-assignment"))
+    found.extend((start, end, "secret-assignment") for start, end in assignments(text))
     # Prefer the enclosing PEM block/provider token over nested assignment matches.
     selected = []
     for start, end, kind in sorted(found, key=lambda item: (item[0], -item[1])):
@@ -192,6 +213,10 @@ def compute(event):
     try:
         raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
         if len(raw) > MAX_INPUT_BYTES:
+            # Drain to EOF (the parent's budget still applies) so the host never gets
+            # EPIPE writing the rest, which it may treat as a hook failure (fail-open).
+            while sys.stdin.buffer.read(1 << 20):
+                pass
             raise ValueError("oversized input")
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
                              parse_constant=invalid_constant, parse_float=finite_float)
@@ -205,10 +230,18 @@ def serialize(output):
     return json.dumps(output, ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
-def write_all(fd, data):
+def write_all(fd, data, timeout=None):
+    """Write every byte, waiting out EAGAIN (a non-blocking pipe) for up to timeout."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     view = memoryview(data)
     while view:
-        view = view[os.write(fd, view):]
+        try:
+            view = view[os.write(fd, view):]
+        except BlockingIOError:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise TimeoutError("stdout not writable")
+            select.select([], [fd], [], remaining)
 
 
 def run_child(event, fd):
@@ -232,8 +265,15 @@ def supervise(event, budget=BUDGET_SECONDS):
     read_fd, write_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
-        os.close(read_fd)
-        run_child(event, write_fd)
+        # The worker talks only through its pipe. Any escape from here (a signal, a
+        # patched run_child) must not unwind into main() and print a second object.
+        try:
+            os.close(read_fd)
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            run_child(event, write_fd)
+        finally:
+            os._exit(1)
     os.close(write_fd)
     chunks, finished = [], False
     try:
@@ -270,7 +310,12 @@ def parse_event(argv):
 
 
 def main(argv=None):
-    """Always exit 0 with a JSON decision on stdout; anything else fails open."""
+    """Exit 0 with at most one JSON decision on stdout; exit 1 if stdout is unwritable.
+
+    Non-JSON stdout, a crash, or a timeout lets a PostToolUse result through, so
+    every other failure becomes a printed rejection.
+    """
+    origin = os.getpid()
     try:
         event = parse_event(argv)
     except BaseException:
@@ -280,11 +325,13 @@ def main(argv=None):
             output = supervise(event)
         except BaseException:
             output = reject(event, ERROR)
+    if os.getpid() != origin:  # a forked worker escaped supervise(); never print twice
+        os._exit(1)
     if output:
         try:
-            write_all(1, serialize(output) + b"\n")
+            write_all(1, serialize(output) + b"\n", WRITE_SECONDS)
         except BaseException:
-            return 1  # let install.py's shell fallback try to print FAILSAFE
+            return 1  # install.py's wrapper discards partial output, prints its fallback
     return 0
 
 
