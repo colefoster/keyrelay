@@ -209,6 +209,13 @@ class WhoisParsingTest(unittest.TestCase):
             with self.assertRaises(ti.IdentityError, msg=case):
                 whois("100.64.0.9", 1)
 
+    def test_binary_resolution(self):
+        f = ti.tailscale_binary
+        self.assertEqual(f({"KEYRELAY_TAILSCALE_BIN": "/x/ts"}, lambda p: True, lambda n: "/p/ts"), "/x/ts")
+        self.assertEqual(f({}, lambda p: True, lambda n: "/p/ts"), ti.MACOS_APP_CLI)
+        self.assertEqual(f({}, lambda p: False, lambda n: "/p/ts"), "/p/ts")
+        self.assertEqual(f({}, lambda p: False, lambda n: None), "tailscale")
+
     def test_rejects_non_ip_peer_without_running(self):
         whois, calls = self.whois("{}")
         with self.assertRaises(ti.IdentityError):

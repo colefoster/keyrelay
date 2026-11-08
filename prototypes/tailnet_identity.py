@@ -7,6 +7,8 @@ client sends. Anything that can't be attributed, or isn't on the allowlist, gets
 
 import ipaddress
 import json
+import os
+import shutil
 import subprocess
 import threading
 import urllib.parse
@@ -24,11 +26,23 @@ class IdentityError(Exception):
     """The peer could not be attributed to a Tailscale identity. Callers must deny."""
 
 
+MACOS_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+
+def tailscale_binary(env=os.environ, exists=os.path.exists, which=shutil.which):
+    """The tailscale CLI: $KEYRELAY_TAILSCALE_BIN, else the macOS app binary, else PATH.
+
+    On macOS the /usr/local/bin/tailscale symlink crashes with a bundleIdentifier error
+    (verified on Tailscale 1.104.4); the app binary invoked by its real path works.
+    """
+    return env.get("KEYRELAY_TAILSCALE_BIN") or (MACOS_APP_CLI if exists(MACOS_APP_CLI) else which("tailscale") or "tailscale")
+
+
 class TailscaleWhois:
     """Resolve a TCP peer with `tailscale whois --json IP:PORT` (LocalAPI /localapi/v0/whois)."""
 
-    def __init__(self, binary="tailscale", timeout=3, run=subprocess.run):
-        self.binary, self.timeout, self.run = binary, timeout, run
+    def __init__(self, binary=None, timeout=3, run=subprocess.run):
+        self.binary, self.timeout, self.run = binary or tailscale_binary(), timeout, run
 
     def __call__(self, ip, port):
         try:
