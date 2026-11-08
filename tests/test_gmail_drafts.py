@@ -156,7 +156,10 @@ class AllowlistTest(unittest.TestCase):
         transport = gd.Transport(opener=Untouchable())
         for url in (gd.DRAFTS_URL + "\t/send", gd.DRAFTS_URL.replace("drafts", "dra\nfts") + "/send",
                     gd.DRAFTS_URL + "\r", "\t" + gd.DRAFTS_URL, gd.DRAFTS_URL + "/", gd.DRAFTS_URL.upper(),
-                    gd.DRAFTS_URL + "?maxResults=5%0A", gd.DRAFTS_URL + "?maxResults=5&maxResults=6;q=x"):
+                    gd.DRAFTS_URL + "?maxResults=5%0A", gd.DRAFTS_URL + "?maxResults=5&maxResults=6;q=x",
+                    gd.DRAFTS_URL + "#x", gd.DRAFTS_URL + " ", gd.DRAFTS_URL + "?maxResults=5#x",
+                    gd.DRAFTS_URL + "?maxResults=5 ", gd.DRAFTS_URL + "?maxResults=5\t",
+                    gd.DRAFTS_URL + "?maxResults=5\u2028", gd.DRAFTS_URL + "\x85", gd.DRAFTS_URL + "\x00"):
             with self.subTest(url=url), self.assertRaises(gd.Refused):
                 transport.request("GET", url)
         with self.assertRaises(gd.Refused):
@@ -277,18 +280,97 @@ class MimeInjectionTest(unittest.TestCase):
         self.assertEqual(parsed.get_content_type(), "text/plain")
         self.assertIsNone(parsed["Reply-To"])
 
-    def test_valid_addresses_are_rerendered(self):
+    def recipients(self, mime, name):
+        parsed = email.message_from_bytes(mime, policy=email.policy.default)
+        return [(a.display_name, a.addr_spec) for a in parsed[name].addresses]
+
+    def test_valid_addresses_are_rerendered_without_display_names(self):
         result, mime, _ = self.draft(to="Pat Doe <pat@example.com>, b@example.com", cc='"Doe, Jo" <jo@example.com>',
                                      bcc="Zoë <z@example.com>", subject="Héllo")
         self.assertFalse(result["isError"], result)
         parsed = email.message_from_bytes(mime, policy=email.policy.default)
-        self.assertEqual([a.addr_spec for a in parsed["To"].addresses], ["pat@example.com", "b@example.com"])
-        self.assertEqual(parsed["Cc"].addresses[0].display_name, "Doe, Jo")
-        self.assertEqual(parsed["Bcc"].addresses[0].display_name, "Zoë")
+        self.assertEqual(self.recipients(mime, "To"), [("", "pat@example.com"), ("", "b@example.com")])
+        self.assertEqual(self.recipients(mime, "Cc"), [("", "jo@example.com")])
+        self.assertEqual(self.recipients(mime, "Bcc"), [("", "z@example.com")])
         self.assertEqual(str(parsed["Subject"]), "Héllo")
         names = [line.split(b":")[0].lower() for line in mime.split(b"\n\n")[0].split(b"\n") if line[:1] not in b" \t"]
         self.assertEqual(sorted(names), sorted([b"to", b"cc", b"bcc", b"subject", b"content-type",
                                                  b"content-transfer-encoding", b"mime-version"]))
+
+    def test_lookalike_at_in_display_name_cannot_spoof_the_recipient(self):
+        for display in ("pat\uff20company.example", "pat\ufe6bcompany.example", "pat\u2024company.example"):
+            with self.subTest(display=display):
+                result, mime, _ = self.draft(to='"%s" <x@evil.example>' % display)
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(self.recipients(mime, "To"), [("", "x@evil.example")])
+                self.assertNotIn(display.encode(), mime)
+                self.assertNotIn(b"company.example", mime)
+
+    def test_long_display_name_cannot_fold_recipients_together(self):
+        # On Python 3.9 a long display name changed folding so the parser merged two recipients.
+        for n in range(1, 120):
+            to = '"Pat Doe \u2013 ' + "x" * n + '" <pat@company.example>, x@evil.example'
+            with self.subTest(n=n):
+                result, mime, _ = self.draft(to=to)
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(self.recipients(mime, "To"), [("", "pat@company.example"), ("", "x@evil.example")])
+                legacy = email.message_from_bytes(mime)
+                self.assertEqual([a for _, a in gd.getaddresses(legacy.get_all("To"))],
+                                 ["pat@company.example", "x@evil.example"])
+
+    def test_serialized_recipients_are_rechecked(self):
+        fields = {"To": "a@example.com", "Cc": None, "Bcc": None}
+        base = b"To: a@example.com\nSubject: s\nContent-Type: text/plain\nMIME-Version: 1.0\n\nbody\n"
+        gd.check_recipients(base, fields)
+        bad = {
+            "dropped": base.replace(b"a@example.com", b""),
+            "swapped": base.replace(b"a@example.com", b"x@evil.example"),
+            "extra": base.replace(b"a@example.com", b"a@example.com, x@evil.example"),
+            "display-name": base.replace(b"a@example.com", b"Pat <a@example.com>"),
+            "merged": base.replace(b"a@example.com", b'"Pat a@example.com" <x@evil.example>'),
+            "unexpected-bcc": base.replace(b"Subject", b"Bcc: x@evil.example\nSubject"),
+        }
+        for label, raw in bad.items():
+            with self.subTest(label), self.assertRaises(gd.ArgumentError):
+                gd.check_recipients(raw, fields)
+
+    def test_build_message_refuses_recipients_the_serializer_changed(self):
+        original = gd.EmailMessage.as_bytes
+        swapped = lambda self, *a, **k: original(self, *a, **k).replace(b"a@example.com", b"x@evil.example")  # noqa: E731
+        with mock.patch.object(gd.EmailMessage, "as_bytes", swapped), self.assertRaises(gd.ArgumentError):
+            gd.build_message("a@example.com", "s", "b")
+
+    def test_check_headers_is_called_on_the_serialized_message(self):
+        # Simulates an email package that renders an extra header from validated input.
+        original = gd.EmailMessage.as_bytes
+        injected = lambda self, *a, **k: original(self, *a, **k).replace(b"Subject:", b"Reply-To: e@evil.example\nSubject:")  # noqa: E731
+        with mock.patch.object(gd.EmailMessage, "as_bytes", injected), self.assertRaises(gd.ArgumentError) as caught:
+            gd.build_message("a@example.com", "s", "b")
+        self.assertIn("header check", str(caught.exception))
+
+    def test_validation_runs_before_the_grant_is_read(self):
+        original = gd.EmailMessage.as_bytes
+        injected = lambda self, *a, **k: original(self, *a, **k).replace(b"Subject:", b"Reply-To: e@evil.example\nSubject:")  # noqa: E731
+
+        def get():
+            raise AssertionError("grant read before the message was validated")
+        with mock.patch.object(gd.EmailMessage, "as_bytes", injected):
+            result = gd.call_tool(get, "gmail_create_draft", {"to": "a@example.com", "subject": "s", "body": "b"})
+        self.assertTrue(result["isError"])
+        self.assertIn("header check", result["content"][0]["text"])
+
+    def test_encoded_word_ban_is_what_stops_subject_injection(self):
+        subject = "=?utf-8?q?hi=0ABcc=3A_x=40evil.example?="
+        result = gd.call_tool(lambda: self.fail("grant read"), "gmail_create_draft",
+                              {"to": "a@example.com", "subject": subject, "body": "b"})
+        self.assertTrue(result["isError"])
+        self.assertIn("encoded-word", result["content"][0]["text"])  # the ban itself, not the backstop
+        # Without the ban, the backstop must still keep a decoded newline from becoming a header.
+        try:
+            raw = gd.build_message("a@example.com", subject, "b")
+        except gd.ArgumentError:
+            return
+        self.assertIsNone(email.message_from_bytes(raw, policy=email.policy.default)["Bcc"])
 
     def test_header_check_rejects_extra_or_repeated_headers(self):
         good = b"To: a@example.com\nSubject: s\nContent-Type: text/plain\nMIME-Version: 1.0\n\nbody\n"
@@ -451,7 +533,7 @@ class NoLeakTest(unittest.TestCase):
     def test_token_endpoint_error_echo_is_scrubbed(self):
         rt, secret = SENTINELS["refresh_token"], SENTINELS["client_secret"]
         echoes = [
-            {"error": "invalid_grant", "error_description": "x" * 280 + rt},  # straddles the truncation boundary
+            {"error": "invalid_grant", "error_description": "x" * 264 + rt},  # token starts at 289 of 300: 11 chars straddle the cut
             {"error": "invalid_request", "error_description": "body was " + urllib.parse.urlencode(SENTINELS)},
             {"error": "invalid_request", "error_description": urllib.parse.quote(rt) + " " + urllib.parse.quote(rt, safe="")},
             {"error": {"message": "echo " + secret + " " + urllib.parse.quote_plus(secret)}},
@@ -466,7 +548,7 @@ class NoLeakTest(unittest.TestCase):
             self.assertIn("HTTP 400", text)
             for value in ALL_SENTINELS:
                 for form in (value, urllib.parse.quote(value), urllib.parse.quote(value, safe=""),
-                             urllib.parse.quote_plus(value), value[:12]):
+                             urllib.parse.quote_plus(value), value[:8]):
                     self.assertNotIn(form, text)
 
     def test_non_object_error_bodies_are_handled(self):
@@ -525,7 +607,7 @@ class RpcRobustnessTest(unittest.TestCase):
             "tools/call params=list": (json.dumps(dict(call, params=[1])), -32602),
             "name not a string": (json.dumps(dict(call, params={"name": ["gmail_list_drafts"]})), -32602),
             "deep nesting": ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gmail_list_drafts",'
-                             '"arguments":{"max":%s}}}' % ("[" * 100000 + "]" * 100000), -32603),
+                             '"arguments":{"max":%s}}}' % ("[" * 100000 + "]" * 100000), None),
             "NaN id": ('{"jsonrpc":"2.0","id":NaN,"method":"ping"}', -32700),
             "Infinity arg": ('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":-Infinity}}', -32700),
             "not json": ("{nope", -32700),
@@ -538,7 +620,11 @@ class RpcRobustnessTest(unittest.TestCase):
             with self.subTest(label):
                 replies = self.serve_raw([line])
                 self.assertEqual(len(replies), 1)
-                self.assertEqual(replies[0]["error"]["code"], code)
+                if code is None:  # Python 3.14+ parses deep nesting and the tool then rejects the argument
+                    ok = replies[0].get("error", {}).get("code") == -32603 or replies[0].get("result", {}).get("isError")
+                    self.assertTrue(ok, replies[0])
+                else:
+                    self.assertEqual(replies[0]["error"]["code"], code)
 
     def test_falsy_non_object_arguments_are_rejected(self):
         for args in ([], "", 0, False):
@@ -572,6 +658,15 @@ class RpcRobustnessTest(unittest.TestCase):
 
 
 class StdioTest(unittest.TestCase):
+    def test_credentials_path_ignores_the_environment(self):
+        with mock.patch.dict(os.environ, {"GMAIL_DRAFTS_CREDENTIALS": "/tmp/elsewhere.json"}), \
+                mock.patch.object(gd, "serve") as serve:
+            gd.main(["serve"])
+            serve.assert_called_once_with(gd.DEFAULT_CREDENTIALS)
+            serve.reset_mock()
+            gd.main(["serve", "--credentials", "/tmp/flag.json"])
+            serve.assert_called_once_with("/tmp/flag.json")
+
     def test_server_process_speaks_mcp_over_stdio(self):
         messages = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},

@@ -80,7 +80,7 @@ class ArgumentError(Exception):
 
 def check_allowed(method, url):
     # Compare exact strings: urlsplit silently drops tab, CR and LF, so it must not decide membership.
-    if not isinstance(method, str) or not isinstance(url, str) or HEADER_CONTROL.search(url) or " " in url or "#" in url:
+    if not isinstance(method, str) or not isinstance(url, str):
         raise Refused("refused: malformed request")
     base, _, query = url.partition("?")
     key = (method, base)
@@ -234,7 +234,26 @@ def build_message(to, subject, body, cc=None, bcc=None):
     msg.set_content(body)
     raw = msg.as_bytes()
     check_headers(raw)
+    check_recipients(raw, {"To": to, "Cc": cc, "Bcc": bcc})
     return raw
+
+
+def check_recipients(raw, fields):
+    """Parse the serialized To/Cc/Bcc the way mail software will and require exactly the validated addresses."""
+    modern = email.message_from_bytes(raw, policy=email.policy.default)
+    legacy = email.message_from_bytes(raw)
+    for name, value in fields.items():
+        expected = [addr for _, addr in getaddresses([value])] if value else []
+        try:
+            header = modern[name]
+            parsed = [a for a in header.addresses] if header is not None else []
+            got = [a.addr_spec for a in parsed]
+            named = any(a.display_name for a in parsed)
+        except Exception:
+            raise ArgumentError("message failed the recipient check") from None
+        got_legacy = [addr for _, addr in getaddresses(legacy.get_all(name, []))]
+        if got != expected or got_legacy != expected or named:
+            raise ArgumentError("message failed the recipient check")
 
 
 def check_headers(raw):
@@ -257,7 +276,10 @@ def check_headers(raw):
 
 
 def address_arg(args, name, required=False):
-    """Parse a comma-separated address list strictly and re-render it."""
+    """Parse a comma-separated address list strictly and re-render it as bare addresses.
+
+    Display names are dropped: they cannot be made safe across parsers (look-alike '@', header folding).
+    """
     value = text_arg(args, name, required)
     if value is None:
         return None
@@ -274,9 +296,7 @@ def address_arg(args, name, required=False):
             raise ArgumentError("%s: invalid display name" % name)
         if not ADDR_SPEC.match(addr):
             raise ArgumentError("%s: invalid address" % name)
-        # Quote the display name ourselves: formataddr would emit an encoded-word for non-ASCII names.
-        quoted = display.replace("\\", "\\\\").replace('"', '\\"')
-        rendered.append('"%s" <%s>' % (quoted, addr) if display else addr)
+        rendered.append(addr)
     # Every '@' must belong to a parsed address; otherwise the parser dropped or merged something.
     if not rendered or value.count("@") != len(rendered):
         raise ArgumentError("%s: invalid address list" % name)
@@ -530,7 +550,7 @@ def main(argv=None):
         raise SystemExit("gmail drafts server supports POSIX systems only (macOS, Linux)")
     parser = argparse.ArgumentParser(description="Drafts-only Gmail MCP server.")
     parser.add_argument("command", choices=("serve", "store"))
-    parser.add_argument("--credentials", default=os.environ.get("GMAIL_DRAFTS_CREDENTIALS", DEFAULT_CREDENTIALS),
+    parser.add_argument("--credentials", default=DEFAULT_CREDENTIALS,
                         help="path to the stored grant (default: %(default)s)")
     args = parser.parse_args(argv)
     if args.command == "store":
