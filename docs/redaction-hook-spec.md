@@ -33,7 +33,7 @@ This prototype adds defense in depth; it does not repair an earlier disclosure.
 
 Reads exactly one UTF-8 JSON object from stdin. Writes either nothing (clean event)
 or one JSON decision to stdout, exiting 0 so Claude Code parses it. It creates no
-files, calls no network services, launches no subprocesses, reads no environment
+files, calls no network services, forks only a copy of itself (no other programs), reads no environment
 credentials, and never opens `transcript_path`. Input exists transiently in memory;
 Python cannot guarantee memory erasure. Diagnostics contain no value fragments,
 fingerprints, user text, arbitrary field names, or exception messages.
@@ -108,9 +108,18 @@ This stops the agent loop but **cannot guarantee suppression of an uninspectable
 result**. The hook never truncates an input and then declares it clean.
 
 The example sets a five-second timeout and `onFailure: "block"` for process
-failures. On PostToolUse, failure blocking still cannot undo execution or redact
-the original result. It is not a substitute for a working replacement. Unsupported
-client versions, hook disabling, and host-level errors can bypass protection.
+failures, but Claude Code 2.1.319 honours `onFailure` only for UserPromptSubmit:
+a PostToolUse crash, timeout, or non-JSON stdout passes the raw result through.
+So the hook never relies on the host: a forked worker does all parsing and
+scanning under a 3-second budget, and the parent converts any worker exception,
+overrun, missing output, or non-JSON output into the fixed rejection, always
+exiting 0. The installed command is wrapped as
+`python3 -I hook --event E || printf '<FAILSAFE JSON>'` so an interpreter that
+cannot start still prints `continue: false`. A stop ends only the current turn;
+the raw result remains in the session, and continuing it sends that result to
+the model, so `stopReason` tells the user to start a new session. See
+[the live test](live-hook-test.md). Unsupported client versions, hook disabling,
+and host-level timeouts can still bypass protection.
 
 ## Detection and false-positive policy
 

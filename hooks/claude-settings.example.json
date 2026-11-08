@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /ABSOLUTE/PATH/TO/keyrelay/hooks/redact_secrets.py --event UserPromptSubmit",
+            "command": "python3 -I /ABSOLUTE/PATH/TO/keyrelay/hooks/redact_secrets.py --event UserPromptSubmit || printf '%s\\n' '{\"continue\":false,\"stopReason\":\"Keyrelay hook could not safely inspect this event. Stop and inspect the hook locally. The tool result was not inspected and is still in the session transcript; start a new session instead of continuing this one.\",\"decision\":\"block\",\"reason\":\"Keyrelay hook could not safely inspect this event. Stop and inspect the hook locally.\"}'",
             "timeout": 5,
             "onFailure": "block"
           }
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /ABSOLUTE/PATH/TO/keyrelay/hooks/redact_secrets.py --event PostToolUse",
+            "command": "python3 -I /ABSOLUTE/PATH/TO/keyrelay/hooks/redact_secrets.py --event PostToolUse || printf '%s\\n' '{\"continue\":false,\"stopReason\":\"Keyrelay hook could not safely inspect this event. Stop and inspect the hook locally. The tool result was not inspected and is still in the session transcript; start a new session instead of continuing this one.\",\"decision\":\"block\",\"reason\":\"Keyrelay hook could not safely inspect this event. Stop and inspect the hook locally.\"}'",
             "timeout": 5,
             "onFailure": "block"
           }

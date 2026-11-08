@@ -5,6 +5,7 @@ import argparse
 import difflib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -13,7 +14,11 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "redact_secrets.py")
 EVENTS = {"UserPromptSubmit": None, "PostToolUse": "*"}
-MARKER = "redact_secrets.py --event "
+# Matches both the current wrapped command and the older bare one.
+OURS = re.compile(r"redact_secrets\.py'? --event (\w+)(?:\s|$)")
+sys.path.insert(0, HERE)
+from redact_secrets import FAILSAFE  # noqa: E402  (stdlib-only, no side effects)
+FAILSAFE_JSON = json.dumps(FAILSAFE, separators=(",", ":"))
 DEFAULT_SETTINGS = os.path.join("~", ".claude", "settings.json")
 
 
@@ -22,7 +27,11 @@ class InstallError(Exception):
 
 
 def command_for(event):
-    return "python3 %s --event %s" % (shlex.quote(SCRIPT), event)
+    # -I: ignore PYTHON* env vars and user site-packages. The printf fallback runs if
+    # python3 is missing or exits non-zero, because the host treats empty or non-JSON
+    # stdout as success and would pass the raw tool result through.
+    return "python3 -I %s --event %s || printf '%%s\\n' %s" % (
+        shlex.quote(SCRIPT), event, shlex.quote(FAILSAFE_JSON))
 
 
 def entry_for(event):
@@ -34,8 +43,8 @@ def entry_for(event):
 
 
 def is_ours(hook, event):
-    return isinstance(hook, dict) and (hook.get("command") or "").endswith(MARKER + event) \
-        and "redact_secrets.py" in hook["command"]
+    match = OURS.search(hook.get("command") or "") if isinstance(hook, dict) else None
+    return bool(match) and match.group(1) == event
 
 
 def load(path):

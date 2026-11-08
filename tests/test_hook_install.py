@@ -91,6 +91,19 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(run(self.path, "--uninstall", "--apply").returncode, 0)
         self.assertEqual(self.read(), original)
 
+    def test_upgrades_older_bare_command_to_fail_closed_wrapper(self):
+        old = {"type": "command", "timeout": 5, "onFailure": "block",
+               "command": "python3 '/old path/hooks/redact_secrets.py' --event PostToolUse"}
+        self.write({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [old]}, {"hooks": [OTHER]}]}})
+        self.assertEqual(run(self.path, "--apply").returncode, 0)
+        commands = [h["command"] for h in ours(self.read())]
+        self.assertEqual(len(commands), 2)
+        for command in commands:
+            self.assertIn("python3 -I ", command)
+            self.assertIn("|| printf ", command)
+            self.assertIn('"continue":false', command)
+        self.assertIn(OTHER, [h for g in self.read()["hooks"]["PostToolUse"] for h in g["hooks"]])
+
     def test_backups_never_overwritten(self):
         self.write({"a": 1})
         run(self.path, "--apply")

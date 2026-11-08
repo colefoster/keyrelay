@@ -1,7 +1,9 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -206,6 +208,81 @@ class ContractTest(unittest.TestCase):
             self.assertEqual(command["onFailure"], "block")
             self.assertNotIn("async", command)
             self.assertIn("--event " + event, command["command"])
+
+
+class FailClosedTest(unittest.TestCase):
+    """Claude Code lets PostToolUse results through on crash, timeout, or bad stdout."""
+
+    def assert_rejected(self, output, event="PostToolUse"):
+        self.assertEqual(output, hook.reject(event, hook.ERROR))
+
+    def test_unexpected_exception_in_worker_fails_closed(self):
+        with patch.object(hook, "compute", side_effect=RuntimeError("boom ghp_x")):
+            self.assert_rejected(hook.supervise("PostToolUse", budget=2))
+
+    def test_worker_over_budget_is_killed_and_fails_closed(self):
+        with patch.object(hook, "compute", side_effect=lambda event: time.sleep(30)):
+            start = time.monotonic()
+            self.assert_rejected(hook.supervise("PostToolUse", budget=0.3))
+            self.assertLess(time.monotonic() - start, 2)
+
+    def test_malformed_or_missing_worker_output_fails_closed(self):
+        for garbage in (b"not json", b"[]", b"\xff", b'{"a": 1'):
+            with patch.object(hook, "compute", return_value={}), \
+                    patch.object(hook, "serialize", return_value=garbage):
+                self.assert_rejected(hook.supervise("PostToolUse", budget=2))
+        with patch.object(hook, "compute", side_effect=lambda event: os._exit(0)):
+            self.assert_rejected(hook.supervise("PostToolUse", budget=2))
+        with patch.object(hook, "compute", return_value={"bad": {1, 2}}):  # unserializable
+            self.assert_rejected(hook.supervise("PostToolUse", budget=2))
+
+    def test_main_turns_any_supervisor_error_into_rejection(self):
+        for error in (ValueError("x"), RuntimeError("x"), KeyboardInterrupt(), OSError("x")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(hook, "supervise", side_effect=error), \
+                    patch.object(hook, "write_all") as write:
+                self.assertEqual(hook.main(["--event", "PostToolUse"]), 0)
+                emitted = json.loads(write.call_args[0][1])
+                self.assert_rejected(emitted)
+
+    def test_bad_arguments_print_universal_failsafe(self):
+        for argv in ([], ["--event", "Stop"], ["--bogus"]):
+            with self.subTest(argv=argv):
+                child = subprocess.run([sys.executable, "-I", str(ROOT / "hooks/redact_secrets.py"), *argv],
+                                       input=b"{}", capture_output=True, timeout=5)
+                self.assertEqual(child.returncode, 0)
+                self.assertEqual(json.loads(child.stdout), hook.FAILSAFE)
+                self.assertIs(hook.FAILSAFE["continue"], False)
+
+    def test_unwritable_stdout_exits_nonzero_for_shell_fallback(self):
+        with patch.object(hook, "supervise", return_value=hook.reject("PostToolUse", hook.ERROR)), \
+                patch.object(hook, "write_all", side_effect=BrokenPipeError()):
+            self.assertEqual(hook.main(["--event", "PostToolUse"]), 1)
+
+    def test_installed_command_falls_back_when_interpreter_fails(self):
+        sys.path.insert(0, str(ROOT / "hooks"))
+        try:
+            import install
+        finally:
+            sys.path.pop(0)
+        for event in hook.EVENTS:
+            command = install.command_for(event)
+            self.assertIn(" -I ", command)
+            for broken in (command.replace("redact_secrets.py", "missing.py"),
+                           command.replace("python3 -I", "false", 1)):
+                with self.subTest(event=event, broken=broken[:20]):
+                    child = subprocess.run(["sh", "-c", broken], input=b"{}",
+                                           capture_output=True, timeout=5)
+                    self.assertEqual(child.returncode, 0)
+                    self.assertEqual(json.loads(child.stdout), hook.FAILSAFE)
+            secret = "ghp_" + invented(36)
+            payload = json.dumps({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                                  "tool_response": {"stdout": secret}}).encode()
+            if event == "PostToolUse":
+                child = subprocess.run(["sh", "-c", command], input=payload,
+                                       capture_output=True, timeout=5)
+                self.assertIn("updatedToolOutput", json.loads(child.stdout)["hookSpecificOutput"])
+                self.assertNotIn(secret.encode(), child.stdout)
 
 
 if __name__ == "__main__":

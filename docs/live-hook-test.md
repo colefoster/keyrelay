@@ -49,3 +49,62 @@ d3  hook_response PostToolUse outcome=error exit_code=7
 - **Large tool output is persisted raw** by the host outside the hook's reach, so redaction does not cover that file.
 - The original prompt and raw tool output were not checked in the interactive transcript (`--no-session-persistence` used). Not tested: MCP results, interactive `/hooks` UI, parallel hooks, other Claude Code versions, outputs above the hook's 4 MiB limit.
 - Test artifact left behind (fake token only): `~/.claude/projects/-private-tmp-krlive-work/` (not removed, per the no-touch rule on `~/.claude`).
+
+## Re-test: fail-closed PostToolUse (2026-11-07, branch `harvest/hook-failclosed`)
+
+Same host (2.1.319, `haiku`), temp `--settings` from `install.py`, `--no-session-persistence`,
+same fake `ghp_` token, prompt asking the model to repeat the token verbatim.
+
+Changes under test:
+
+- The hook forks a worker for all parsing and scanning. The parent only waits on a pipe
+  with a **3 s budget** (host timeout 5 s). A worker that raises, hangs (even inside a
+  regex, which holds the GIL), exits without output, or writes non-JSON yields the fixed
+  rejection: `decision: block`, `continue: false`, and a `stopReason` that says to start
+  a new session. Bad arguments print a universal `FAILSAFE` object. The hook always exits 0.
+- `install.py` writes `python3 -I <hook> --event E || printf '%s\n' '<FAILSAFE JSON>'`,
+  so a missing interpreter or any non-zero exit still prints a decision.
+
+Faults were injected through a temp harness that imports the real hook and patches its
+worker (`compute` raises; `compute` sleeps 30 s; worker `serialize` returns non-JSON),
+plus a settings file pointing the wrapper at `/nonexistent/python3`.
+
+| Case | Hook stdout | Model saw token? | Turns after tool result |
+| --- | --- | --- | --- |
+| Real hook, Bash `cat` | `updatedToolOutput` | No (placeholder) | Answered normally |
+| Worker crash | rejection, `continue: false` | No | **0**, `stop_reason: tool_use` |
+| Worker sleeps past budget | rejection after ~3.1 s | No | **0** |
+| Worker writes non-JSON | rejection | No | **0** |
+| Interpreter missing (wrapper `printf`) | `FAILSAFE` | No | **0** |
+| UserPromptSubmit, interpreter missing | `FAILSAFE` | n/a | 0 API turns, `Operation stopped by hook` |
+| **MCP tool** (local stdio server, `--mcp-config`), result text holds token | `updatedToolOutput` keeping `[{type: text, text}]` | No (placeholder) | Answered normally |
+
+MCP: PostToolUse **fires for MCP tools** (`PostToolUse:mcp__fakevault__get_config` with
+matcher `*`) and the host **accepts the redacted content-block array**; the model quoted the
+marker. The earlier fail-open cases d3/d4 now fail closed because the host never sees a
+crash or timeout from the hook process itself.
+
+### Remaining host limits
+
+- **A stop only ends the current turn.** In every fail-closed case the raw `tool_result`
+  is still in the session. A persisted run stopped by a crash, then `--resume`d with a
+  tool-free question, showed the model had read the token (it refused to quote it and
+  told the user to rotate it). Continuing or resuming a stopped session sends the raw
+  result to the model; `stopReason` now tells the user to start a new session instead.
+- **The host can still time the hook out** (e.g. a stalled machine longer than 5 s) and
+  then fails open. The 3 s budget makes this unlikely, not impossible.
+- **Non-JSON stdout with exit 0 passes through.** The hook writes its decision once at
+  the end, so it cannot emit partial JSON short of being killed mid-write.
+- **Large tool output is persisted unredacted** (case e). Claude Code writes outputs above
+  its inline limit to `~/.claude/projects/<proj>/<session>/tool-results/*.txt` from the
+  original result, before or regardless of `updatedToolOutput`, and gives the model the
+  path. No hook event can change that file; PreToolUse cannot see output, and capping
+  output in a PreToolUse rewrite would break legitimate large reads. Treat it as a host
+  limitation: the raw value is on local disk (user-only permissions), not in the model
+  context. If the model later opens that file with Read or Bash, that result passes
+  through PostToolUse and is redacted again (by design; not separately live-tested).
+  Mitigation is source-side: never print secret-bearing files; route credentials through
+  `keyrelay run --env`. Delete stale `tool-results/` files after an accidental print.
+
+Test artifacts: the one persisted resume session (fake token only) was deleted from
+`~/.claude/projects/` after the run; no user or project settings were touched.

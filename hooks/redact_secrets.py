@@ -5,8 +5,12 @@ import argparse
 from collections import Counter
 import json
 import math
+import os
 import re
+import select
+import signal
 import sys
+import time
 
 
 MAX_INPUT_BYTES = 4 * 1024 * 1024
@@ -19,6 +23,17 @@ INSTRUCTION = (
     "or registered by this hook; redaction markers are not retrievable handles."
 )
 ERROR = "Keyrelay hook could not safely inspect this event. Stop and inspect the hook locally."
+# Claude Code ignores onFailure for PostToolUse: a crash, timeout, or non-JSON stdout
+# lets the raw result through. So the hook must always print a decision itself, and
+# finish well inside the 5 s host timeout.
+BUDGET_SECONDS = 3.0
+# A stop only ends the current turn: the raw result stays in the transcript and the
+# model reads it if the session is continued or resumed (seen live on 2.1.319).
+STOP = ERROR + (" The tool result was not inspected and is still in the session "
+                "transcript; start a new session instead of continuing this one.")
+# Valid for any event when the event itself is unknown. install.py's shell fallback
+# prints the same object if the interpreter cannot start.
+FAILSAFE = {"continue": False, "stopReason": STOP, "decision": "block", "reason": ERROR}
 
 
 def token_rule(expression):
@@ -126,7 +141,7 @@ def reject(event, reason):
         }
     else:
         # PostToolUse 'block' alone only annotates; it does not suppress a result.
-        output.update({"continue": False, "stopReason": reason})
+        output.update({"continue": False, "stopReason": STOP})
     return output
 
 
@@ -172,22 +187,104 @@ def finite_float(value):
     return parsed
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--event", choices=EVENTS, required=True)
-    args = parser.parse_args()
+def compute(event):
+    """Read and judge one event. Expected input errors become a fixed rejection."""
     try:
         raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
         if len(raw) > MAX_INPUT_BYTES:
             raise ValueError("oversized input")
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
                              parse_constant=invalid_constant, parse_float=finite_float)
-        output = process(payload, args.event)
+        return process(payload, event)
     except (ValueError, RecursionError, OSError):
         # Exception messages and tracebacks can contain untrusted input. Never echo them.
-        output = reject(args.event, ERROR)
+        return reject(event, ERROR)
+
+
+def serialize(output):
+    return json.dumps(output, ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def run_child(event, fd):
+    """Worker side of the fork. Never returns; never prints a traceback."""
+    code = 1
+    try:
+        write_all(fd, serialize(compute(event)))
+        code = 0
+    except BaseException:
+        pass
+    os._exit(code)
+
+
+def supervise(event, budget=BUDGET_SECONDS):
+    """Run compute() in a forked worker and return its decision, or a rejection.
+
+    The parent only waits on a pipe, so a worker stuck inside C code (a regex holds
+    the GIL), crashing, or writing garbage still yields a fail-closed answer in time.
+    """
+    deadline = time.monotonic() + budget
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        run_child(event, write_fd)
+    os.close(write_fd)
+    chunks, finished = [], False
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([read_fd], [], [], remaining)[0]:
+                break
+            chunk = os.read(read_fd, 1 << 20)
+            if not chunk:
+                finished = True
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(read_fd)
+        if not finished:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        _, status = os.waitpid(pid, 0)
+    if not finished or status != 0:
+        return reject(event, ERROR)
+    try:
+        output = json.loads(b"".join(chunks).decode("ascii"))
+    except ValueError:
+        output = None
+    return output if isinstance(output, dict) else reject(event, ERROR)
+
+
+def parse_event(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--event", choices=EVENTS, required=True)
+    return parser.parse_args(argv).event
+
+
+def main(argv=None):
+    """Always exit 0 with a JSON decision on stdout; anything else fails open."""
+    try:
+        event = parse_event(argv)
+    except BaseException:
+        output = FAILSAFE
+    else:
+        try:
+            output = supervise(event)
+        except BaseException:
+            output = reject(event, ERROR)
     if output:
-        sys.stdout.write(json.dumps(output, ensure_ascii=True, allow_nan=False) + "\n")
+        try:
+            write_all(1, serialize(output) + b"\n")
+        except BaseException:
+            return 1  # let install.py's shell fallback try to print FAILSAFE
     return 0
 
 
