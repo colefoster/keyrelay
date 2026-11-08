@@ -54,9 +54,11 @@ def command_for(event, python="python3", script=SCRIPT):
     # means the host sees exactly one object: the hook's complete output, or (if the
     # interpreter is missing or the hook exits non-zero, possibly after a partial
     # write) the fallback. Empty or non-JSON stdout would let a tool result through.
-    return ("out=$(%s -I %s --event %s) || out=%s; [ -z \"$out\" ] || printf '%%s\\n' \"$out\""
-            " # %s:%s" % (shlex.quote(python), shlex.quote(script), event,
-                          shlex.quote(fallback_json(event)), MARKER, event))
+    # Output that is not empty and not shaped like one JSON object also becomes the fallback.
+    fb = shlex.quote(fallback_json(event))
+    return ("out=$(%s -I %s --event %s) || out=%s; case \"$out\" in ''|'{'*'}') ;; *) out=%s;; esac;"
+            " [ -z \"$out\" ] || printf '%%s\\n' \"$out\" # %s:%s"
+            % (shlex.quote(python), shlex.quote(script), event, fb, fb, MARKER, event))
 
 
 def entry_for(event, python="python3"):

@@ -252,6 +252,21 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not an executable", r.stderr)
 
+    def test_wrapper_turns_non_json_stdout_into_fallback(self):
+        import subprocess, tempfile
+        cases = {'print("not json")': "fallback", 'print("{\\"ok\\": 1}")': '{"ok": 1}', "pass": "",
+                 'import sys; sys.stdout.write("{\\"a\\":"); sys.exit(1)': "fallback"}
+        with tempfile.TemporaryDirectory() as tmp:
+            hook = Path(tmp) / "h.py"
+            for body, want in cases.items():
+                hook.write_text(body + "\n")
+                cmd = install.command_for("PostToolUse", script=str(hook))
+                out = subprocess.run(["sh", "-c", cmd], input="{}", capture_output=True, text=True).stdout.strip()
+                if want == "fallback":
+                    self.assertEqual(json.loads(out), json.loads(install.fallback_json("PostToolUse")), body)
+                else:
+                    self.assertEqual(out, want, body)
+
     def test_example_matches_installed_command(self):
         example = json.loads((ROOT / "hooks" / "claude-settings.example.json").read_text())
         placeholder = "/ABSOLUTE/PATH/TO/keyrelay/hooks/redact_secrets.py"
