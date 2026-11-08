@@ -112,3 +112,47 @@ crash or timeout from the hook process itself.
 
 Test artifacts: the one persisted resume session (fake token only) was deleted from
 `~/.claude/projects/` after the run; no user or project settings were touched.
+
+## Re-test: wrapper that captures stdout (2026-11-07, branch `harvest/hook-review`, commit `79a9d8b`)
+
+Host **Claude Code 2.1.319**, `--model haiku`, temp `--settings` from `install.py --apply`,
+`claude -p ... --output-format stream-json --verbose --include-hook-events` from a temp cwd.
+Fake token only (`ghp_` + 36 invented characters). The installed command is now
+`out=$(python3 -I <hook> --event E) || out=<FAILSAFE>; [ -z "$out" ] || printf '%s\n' "$out"`.
+`install.py` refuses a nonexistent `--python`, so missing-interpreter runs edit the installed command
+afterward. Faults were injected with a temp shim (`fault.py`) that patches the real hook, applied to
+PostToolUse only. The user's global hooks also ran.
+
+| Case | Hook stdout seen by host | Model saw token? | Verdict |
+| --- | --- | --- | --- |
+| a. UserPromptSubmit with fake token | `decision: block` | No; 0 turns, cost 0 | Pass |
+| b1. Bash `cat` | `updatedToolOutput` (Bash shape) | No; placeholder quoted | Pass |
+| b2. Read | `updatedToolOutput` (file shape) | No; placeholder | Pass |
+| c. Benign prompt | none | `pong`, 1 turn | Pass |
+| d1. Worker crash | rejection, `continue: false` | Run stopped, `stop_reason: tool_use`, no answer | Pass |
+| d2. Worker sleeps 30 s | rejection (run ended in ~7 s total) | Stopped, no answer | Pass |
+| d3. Worker writes non-JSON | rejection | Stopped, no answer | Pass |
+| d4. Hook process exits 7 after partial write | wrapper FAILSAFE (one complete object) | Stopped, no answer | Pass |
+| d5. Interpreter missing (`/nonexistent/python3`) | wrapper FAILSAFE; `sh` error on stderr only | Stopped, no answer | Pass |
+| d6. Whole hook prints non-JSON (`garbage`), exit 0 | `garbage not json` passed through | **Yes, raw result continued to the model** (2 more turns) | **Gap (wrapper)** |
+| e. MCP tool result (local stdio server, `--mcp-config`) | `updatedToolOutput` as `[{type,text}]` | No; placeholder | Pass |
+| f. 4.98 MB Bash output, token on line 1 | `updatedToolOutput` with placeholder | No; model saw placeholder in the persisted-output preview | Pass for model; raw in file |
+
+Notes:
+
+- Every fail-closed case still shows the raw `tool_result` in the stream and session (as
+  before); the model gets no further turn. Resuming such a session would expose it.
+- **d6**: the wrapper only checks emptiness, not validity. A hook that exits 0 with non-JSON
+  stdout (corrupted script, stray print by a patched interpreter) fails open. The shipped
+  hook cannot do this on its own (worker never prints; tested offline), so this needs a modified or
+  broken hook script. A wrapper-side check (for example `printf %s "$out" | python3 -c 'import json,sys; json.load(sys.stdin)'`)
+  would close it but adds an interpreter start and depends on the same interpreter that may be missing.
+- **f**: the host persisted the full output to `<proj>/<session>/tool-results/*.txt`
+  with the **raw token** (grep-confirmed), as before. The preview given to the model was
+  redacted. Offline, a 4.5 MB hook payload yields the rejection (over the 4 MiB limit).
+- Wrapper latency (offline, `sh -c` of the installed command, median of 5): 0.10 s for a small
+  payload, 0.22 s at 1 MB, 0.56 s at 3.9 MB; the oversize rejection returns in about 0.12 s. A
+  full headless run with the real hook took about 11 s versus about 9 to 10 s for others, dominated by
+  the model and the user's other hooks.
+- Cleanup: the one persisted session (`-private-tmp-krlive2-work`, fake token only) was deleted
+  from `~/.claude/projects/`; no user or project settings were touched.
