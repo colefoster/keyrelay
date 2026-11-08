@@ -22,10 +22,14 @@ followed, and proxy settings from the environment are ignored. Credentials never
 tool results and errors never contain them.
 
 Header arguments (`to`, `cc`, `bcc`, `subject`) are single-line plain text. The server rejects RFC 2047
-encoded-words (`=?`), address groups (`:` or `;`), and control characters, and re-renders each address list. After
+encoded-words (`=?`), address groups (`:` or `;`), and control characters, and re-renders each address list.
+Address arguments also reject backslashes, parenthesized comments, `@` in display names, and internationalized
+(non-ASCII) addresses. After
 building the message, it checks that the only headers are `To`, `Cc`, `Bcc`, `Subject`, `Content-Type`,
 `Content-Transfer-Encoding`, and `MIME-Version`, each at most once, and that the message is a single `text/plain`
 part. Non-ASCII text is still allowed; the server encodes it itself.
+
+On first use the server mints a token and checks that the stored grant's scope is exactly `gmail.compose`.
 
 Standard library only, Python 3.9+, macOS or Linux. This prototype is untested against the live Gmail API.
 

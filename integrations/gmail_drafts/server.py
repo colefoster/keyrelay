@@ -53,7 +53,6 @@ MAX_BODY = 200_000
 MAX_RECIPIENTS = 50
 MAX_ERROR = 300
 MAX_LINE = 1_048_576  # bytes per JSON-RPC line
-MAX_DEPTH = 32  # JSON nesting per line; real MCP messages need far less
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MESSAGE_HEADERS = ("to", "cc", "bcc", "subject", "content-type", "content-transfer-encoding", "mime-version")
@@ -264,11 +263,15 @@ def address_arg(args, name, required=False):
         return None
     if ":" in value or ";" in value:
         raise ArgumentError("%s: group syntax (':' or ';') is not allowed" % name)
+    if "\\" in value or "(" in value:
+        raise ArgumentError("%s: backslashes and comments are not allowed" % name)
     pairs = getaddresses([value])
     if len(pairs) > MAX_RECIPIENTS:
         raise ArgumentError("%s: at most %d addresses" % (name, MAX_RECIPIENTS))
     rendered = []
     for display, addr in pairs:
+        if HEADER_CONTROL.search(display) or "=?" in display or "@" in display:
+            raise ArgumentError("%s: invalid display name" % name)
         if not ADDR_SPEC.match(addr):
             raise ArgumentError("%s: invalid address" % name)
         # Quote the display name ourselves: formataddr would emit an encoded-word for non-ASCII names.
@@ -394,6 +397,10 @@ def handle(message, gmail):
     return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
 
+def scope_ok(scope):
+    return isinstance(scope, str) and set(scope.split()) == {COMPOSE_SCOPE}
+
+
 def lazy_gmail(path, transport=None):
     """Read the credentials file only when a tool first runs, so tools/list works without it."""
     state = {}
@@ -407,26 +414,20 @@ def lazy_gmail(path, transport=None):
                 raise GmailError("cannot read the credentials file; run the store step in docs/gmail-drafts.md") from None
             if not isinstance(creds, dict):
                 raise GmailError("credentials file is not a JSON object")
-            state["gmail"] = Gmail(creds, transport)
+            gmail = Gmail(creds, transport)
+            try:
+                scope = gmail.refresh().get("scope")
+            except (GmailError, Refused) as exc:
+                raise GmailError(str(exc)) from None
+            if not scope_ok(scope):
+                raise GmailError("the stored grant's scope must be exactly " + COMPOSE_SCOPE)
+            state["gmail"] = gmail
         return state["gmail"]
     return get
 
 
 def _reject_constant(name):
     raise ValueError("non-finite number")
-
-
-def _too_deep(text):
-    depth = 0
-    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', text):
-        token = match.group()
-        if token in "[{":
-            depth += 1
-            if depth > MAX_DEPTH:
-                return True
-        elif token in "]}":
-            depth -= 1
-    return False
 
 
 def read_lines(stream):
@@ -454,8 +455,6 @@ def read_lines(stream):
 def answer_line(line, gmail):
     if line is None:
         return rpc_error(None, -32700, "parse error")
-    if _too_deep(line):
-        return rpc_error(None, -32600, "invalid request: nested too deeply")
     try:
         message = json.loads(line, parse_constant=_reject_constant)
     except ValueError:
@@ -506,7 +505,7 @@ def store(path, stdin=None, transport=None):
     except (GmailError, Refused) as exc:
         raise SystemExit("not saved: " + str(exc)) from None
     scope = token_info.get("scope")
-    if not isinstance(scope, str) or set(scope.split()) != {COMPOSE_SCOPE}:
+    if not scope_ok(scope):
         raise SystemExit("not saved: the grant's scope must be exactly %s (got %s)"
                          % (COMPOSE_SCOPE, str(scope)[:200] if scope else "none"))
     directory = os.path.dirname(os.path.abspath(path))

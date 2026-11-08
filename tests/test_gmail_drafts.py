@@ -9,7 +9,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,11 +148,8 @@ class AllowlistTest(unittest.TestCase):
         for h in handlers:
             if isinstance(h, urllib.request.ProxyHandler):
                 self.assertEqual(h.proxies, {})
-        os.environ["HTTPS_PROXY"] = "http://proxy.invalid:1"
-        try:
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.invalid:1"}):
             handlers = gd.Transport().opener.handlers
-        finally:
-            del os.environ["HTTPS_PROXY"]
         self.assertFalse([h for h in handlers if isinstance(h, urllib.request.ProxyHandler) and h.proxies])
 
     def test_urls_are_compared_exactly(self):
@@ -255,6 +254,12 @@ class MimeInjectionTest(unittest.TestCase):
             "nel": {"to": "a@example.com\x85Bcc: x@example.com"},
             "no-address": {"to": "just a name"},
             "dropped-address": {"to": "a@example.com <b@example.com>"},
+            "bs-quoted-encoded-word": {"to": r'"=\?utf-8?q?x=0BX-Evil=3A_1?=" <a@example.com>'},
+            "bs-comment-encoded-word": {"to": r"a@example.com (=\?utf-8?q?x=0BX-Evil=3A_1?=)"},
+            "backslash-address": {"to": r"a\b@example.com"},
+            "paren-address": {"to": "a@example.com (note)"},
+            "at-in-display": {"to": '"pat@work" <pat@example.com>'},
+            "idn-address": {"to": "a@exämple.com"},
         }
         for label, overrides in cases.items():
             with self.subTest(label):
@@ -491,6 +496,28 @@ class RpcRobustnessTest(unittest.TestCase):
         self.assertEqual(replies[-1], {"jsonrpc": "2.0", "id": 99, "result": {}})  # still alive
         return replies[:-1]
 
+    def test_unterminated_string_line_is_fast(self):
+        line = '{"jsonrpc":"2.0","id":1,"method":"ping","x":"' + "a" * (512 * 1024 - 100)
+        start = time.monotonic()
+        replies = self.serve_raw([line])
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(replies[0]["error"]["code"], -32700)
+
+    def test_serve_time_scope_check(self):
+        for scope in ("https://mail.google.com/", gd.COMPOSE_SCOPE + " https://mail.google.com/", None):
+            payload = {"access_token": ACCESS, "expires_in": 3599}
+            if scope is not None:
+                payload["scope"] = scope
+            fake = FakeGoogle(token_payload=payload)
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "grant.json")
+                with open(path, "w") as f:
+                    json.dump(SENTINELS, f)
+                get = gd.lazy_gmail(path, gd.Transport(opener=fake))
+                with self.assertRaises(gd.GmailError):
+                    get()
+                self.assertEqual([c[1] for c in fake.calls], [gd.TOKEN_URL])
+
     def test_malformed_lines_get_errors_and_the_server_keeps_running(self):
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
         cases = {
@@ -498,7 +525,7 @@ class RpcRobustnessTest(unittest.TestCase):
             "tools/call params=list": (json.dumps(dict(call, params=[1])), -32602),
             "name not a string": (json.dumps(dict(call, params={"name": ["gmail_list_drafts"]})), -32602),
             "deep nesting": ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gmail_list_drafts",'
-                             '"arguments":{"max":%s}}}' % ("[" * 100000 + "]" * 100000), -32600),
+                             '"arguments":{"max":%s}}}' % ("[" * 100000 + "]" * 100000), -32603),
             "NaN id": ('{"jsonrpc":"2.0","id":NaN,"method":"ping"}', -32700),
             "Infinity arg": ('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":-Infinity}}', -32700),
             "not json": ("{nope", -32700),
