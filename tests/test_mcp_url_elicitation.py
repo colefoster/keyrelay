@@ -2,10 +2,11 @@
 
 import json
 import os
-import select
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.parse
@@ -25,6 +26,10 @@ class Client:
             env["KEYRELAY_PROBE_TTL"] = str(ttl)
         self.proc = subprocess.Popen([sys.executable, str(PROBE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
         self.seen = []  # every line the server sent the client
+        # A reader thread, not select() on the buffered pipe: readline() may buffer a second line
+        # that select() then never reports.
+        self.lines = queue.Queue()
+        threading.Thread(target=self.pump, daemon=True).start()
         self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                    "params": {"protocolVersion": "2025-11-25", "capabilities": caps, "clientInfo": {"name": "test", "version": "0"}}})
         self.init = self.read()
@@ -34,10 +39,15 @@ class Client:
         self.proc.stdin.write(json.dumps(message) + "\n")
         self.proc.stdin.flush()
 
+    def pump(self):
+        for line in self.proc.stdout:
+            self.lines.put(line)
+
     def read(self, timeout=10):
-        if not select.select([self.proc.stdout], [], [], timeout)[0]:
-            raise AssertionError("probe sent nothing within %ss" % timeout)
-        line = self.proc.stdout.readline()
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty:
+            raise AssertionError("probe sent nothing within %ss" % timeout) from None
         self.seen.append(line)
         return json.loads(line)
 

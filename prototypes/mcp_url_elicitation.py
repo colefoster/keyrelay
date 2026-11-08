@@ -26,17 +26,18 @@ Env: KEYRELAY_PROBE_LOG=path appends the client's initialize capabilities as JSO
 Tailnet mode (docs/elicitation-identity.md): KEYRELAY_ELICIT_BIND=<this machine's 100.x address>
 serves the form there instead of on 127.0.0.1, and only to a peer that `tailscale whois` attributes
 to a login in KEYRELAY_ELICIT_ALLOW_LOGINS (comma-separated, required) and, if set, a node StableID
-in KEYRELAY_ELICIT_ALLOW_NODES. KEYRELAY_TAILSCALE names the tailscale CLI. Misconfiguration
-fails closed to the CLI fallback.
+in KEYRELAY_ELICIT_ALLOW_NODES. The broker's own node is always refused, so open the link on
+another device. KEYRELAY_TAILSCALE_BIN overrides the tailscale CLI (default: the macOS app
+binary, else PATH). Misconfiguration fails closed to the CLI fallback.
 """
 
+import itertools
 import json
 import os
 import secrets
 import sys
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,7 +53,9 @@ FALLBACK = ("This MCP client does not support URL elicitation. Use the Keyrelay 
 
 out_lock = threading.Lock()
 waiters = {}  # our request id -> [Event, response]
-state = {"caps": {}, "next_id": 0, "cancelled": set()}
+state = {"caps": {}, "cancelled": set()}
+request_ids = itertools.count(1)
+LOCK_WAIT = 1  # seconds; a handler holding keyrelay.lock must not wedge the tool call
 
 
 def send(message):
@@ -63,8 +66,7 @@ def send(message):
 
 def ask_client(method, params, cancelled, timeout):
     """Send a server->client request and wait for its response (or cancel/timeout)."""
-    state["next_id"] += 1
-    rid = "kr-%d" % state["next_id"]
+    rid = "kr-%d" % next(request_ids)
     slot = [threading.Event(), None]
     waiters[rid] = slot
     send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
@@ -81,8 +83,18 @@ def supports_url_mode():
     return isinstance(elicitation, dict) and isinstance(elicitation.get("url"), dict)
 
 
+class LocalHandler(keyrelay.handler_factory()):
+    timeout = tailnet_identity.SOCKET_TIMEOUT
+
+    def handle(self):
+        try:
+            super().handle()
+        except OSError:
+            pass  # stalled client timed out
+
+
 def local_broker():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), keyrelay.handler_factory())
+    server = keyrelay.ThreadingHTTPServer(("127.0.0.1", 0), LocalHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, "http://127.0.0.1:%d" % server.server_port
 
@@ -90,14 +102,14 @@ def local_broker():
 def configured_broker():
     """Local loopback broker by default; the identity-gated Tailnet broker when KEYRELAY_ELICIT_BIND is set.
 
-    Raises ValueError on an incomplete Tailnet configuration so the caller fails closed."""
+    Raises ValueError, OSError or IdentityError on a bad Tailnet configuration so the caller fails closed."""
     bind = os.environ.get("KEYRELAY_ELICIT_BIND")
     if not bind:
         return local_broker()
     policy = tailnet_identity.Policy(os.environ.get("KEYRELAY_ELICIT_ALLOW_LOGINS", "").split(","),
                                      os.environ.get("KEYRELAY_ELICIT_ALLOW_NODES", "").split(","))
-    resolve = tailnet_identity.TailscaleWhois(os.environ.get("KEYRELAY_TAILSCALE", "tailscale"))
-    return tailnet_identity.serve(policy, resolve, bind)
+    resolve = tailnet_identity.TailscaleWhois()  # binary from tailnet_identity.tailscale_binary()
+    return tailnet_identity.serve(policy, resolve, bind, resolve.self_node)
 
 
 def open_request(ttl):
@@ -113,8 +125,12 @@ def open_request(ttl):
 
 
 def take_if_ready(request_id):
-    """Return ("ready", value) once, ("waiting", None), or ("missing", None) after expiry."""
-    with keyrelay.lock:
+    """Return ("ready", value) once, ("waiting", None), or ("missing", None) after expiry.
+
+    "waiting" too if keyrelay.lock is busy, so the caller can still notice cancel or expiry."""
+    if not keyrelay.lock.acquire(timeout=LOCK_WAIT):
+        return "waiting", None
+    try:
         item = keyrelay.pending.get(request_id)
         if item is None or item["expires"] < time.monotonic():
             keyrelay.pending.pop(request_id, None)
@@ -123,6 +139,8 @@ def take_if_ready(request_id):
             return "waiting", None
         del keyrelay.pending[request_id]
         return "ready", item["secret"]
+    finally:
+        keyrelay.lock.release()
 
 
 def handoff(call_id, broker=configured_broker):
@@ -132,8 +150,8 @@ def handoff(call_id, broker=configured_broker):
     ttl = max(1, min(keyrelay.TTL, int(os.environ.get("KEYRELAY_PROBE_TTL", keyrelay.TTL))))
     try:
         server, base = broker()
-    except ValueError:
-        # Tailnet mode asked for but not fully configured: never fall back to an ungated form.
+    except (ValueError, OSError, tailnet_identity.IdentityError):
+        # Tailnet mode misconfigured (or the bind failed): never fall back to an ungated form.
         return {"outcome": "misconfigured", "fallback": FALLBACK}
     request_id = None
     try:
@@ -175,9 +193,12 @@ def handoff(call_id, broker=configured_broker):
     finally:
         server.shutdown()
         server.server_close()
-        if request_id:
-            with keyrelay.lock:
+        if request_id and keyrelay.lock.acquire(timeout=LOCK_WAIT):
+            try:
                 keyrelay.pending.pop(request_id, None)
+            finally:
+                keyrelay.lock.release()
+            # If the lock stayed busy, route() purges the expired request later.
 
 
 def log_handshake(params):

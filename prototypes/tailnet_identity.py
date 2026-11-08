@@ -5,6 +5,7 @@ Tailscale identity by looking up the TCP peer with `tailscale whois`, never from
 client sends. Anything that can't be attributed, or isn't on the allowlist, gets 403.
 """
 
+import io
 import ipaddress
 import json
 import os
@@ -44,20 +45,40 @@ class TailscaleWhois:
     def __init__(self, binary=None, timeout=3, run=subprocess.run):
         self.binary, self.timeout, self.run = binary or tailscale_binary(), timeout, run
 
-    def __call__(self, ip, port):
+    def _json(self, *args):
         try:
-            address = ipaddress.ip_address(ip)
-            proc = self.run([self.binary, "whois", "--json", "%s:%d" % (address, int(port))],
-                            capture_output=True, text=True, timeout=self.timeout)
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            proc = self.run([self.binary, *args], capture_output=True, text=True, timeout=self.timeout,
+                            stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
             raise IdentityError(type(exc).__name__) from None
         if proc.returncode != 0:
-            raise IdentityError("whois exited %d" % proc.returncode)
+            raise IdentityError("tailscale %s exited %d" % (args[0], proc.returncode))
         try:
-            data = json.loads(proc.stdout)
+            return json.loads(proc.stdout)
+        except ValueError:
+            raise IdentityError("unparseable tailscale %s output" % args[0]) from None
+
+    def self_node(self, ip):
+        """This node's StableID if `ip` is one of its Tailscale addresses (`tailscale status --json`)."""
+        try:
+            own = self._json("status", "--json").get("Self") or {}
+            ips, stable_id = own.get("TailscaleIPs") or [], own.get("ID")
+        except AttributeError:
+            raise IdentityError("unparseable tailscale status output") from None
+        if ip not in ips or not (isinstance(stable_id, str) and stable_id):
+            raise IdentityError("bind address is not this node's Tailscale address")
+        return stable_id
+
+    def __call__(self, ip, port):
+        try:
+            address = "%s:%d" % (ipaddress.ip_address(ip), int(port))
+        except ValueError:
+            raise IdentityError("not an IP peer") from None
+        data = self._json("whois", "--json", address)
+        try:
             node, user = data.get("Node") or {}, data.get("UserProfile") or {}
             login, stable_id, tags = user.get("LoginName"), node.get("StableID"), node.get("Tags") or []
-        except (ValueError, AttributeError):
+        except AttributeError:
             raise IdentityError("unparseable whois output") from None
         if not (isinstance(login, str) and login and isinstance(stable_id, str) and stable_id and isinstance(tags, list)):
             raise IdentityError("whois output lacks a user or node")
@@ -86,16 +107,31 @@ def tailnet_address(value):
     return str(address)
 
 
-def gated_handler(policy, resolve, authority):
+# A stalled client may hold a handler this long; route() reads the body under keyrelay.lock.
+SOCKET_TIMEOUT = 10
+PIN_FETCH_SITES = (None, "none", "same-origin")
+
+
+def gated_handler(policy, resolve, authority, denied_nodes=()):
     """keyrelay's form handler, reachable only at `authority` by an allowlisted Tailscale identity.
 
     Only the form (GET /r/ID) and its submission (POST /r/ID/submit) are served: requests are
     created and claimed in-process, so no HTTP API is exposed on the Tailnet. The first allowed
-    node that loads a form is pinned to it; the submission must come from that same node.
+    node to load or submit a form is pinned to it; later requests must come from that same node.
+    Nodes in `denied_nodes` (the broker's own node, see serve()) are refused even if allowlisted.
     """
     base = keyrelay.handler_factory()
+    denied_nodes = frozenset(denied_nodes)
 
     class Gated(base):
+        timeout = SOCKET_TIMEOUT
+
+        def handle(self):
+            try:
+                super().handle()
+            except OSError:
+                pass  # socket timeout from a stalled client: drop the connection quietly
+
         def authorized(self):
             # Exact authority defeats DNS rebinding, as in local mode.
             if self.headers.get("Host") != authority:
@@ -107,25 +143,58 @@ def gated_handler(policy, resolve, authority):
                 return False
             try:
                 identity = resolve(self.client_address[0], self.client_address[1])
-            except IdentityError:
-                return False  # fail closed
-            except Exception:  # a resolver bug must not open the form
+            except Exception:  # IdentityError, or a resolver bug: fail closed either way
                 return False
-            if not isinstance(identity, Identity) or not policy.allows(identity):
+            if not isinstance(identity, Identity) or not policy.allows(identity) or identity.node in denied_nodes:
+                return False
+            if submit and not self.buffer_body():
                 return False
             with keyrelay.lock:
                 item = keyrelay.pending.get(parts[1])
                 if item is None:
                     return True  # route() answers 404 without revealing anything
-                return item.setdefault("node", identity.node) == identity.node
+                if "node" not in item:
+                    # Only a top-level visit or the form's own fetch may claim the pin, not a cross-site subrequest.
+                    if self.headers.get("Sec-Fetch-Site") not in PIN_FETCH_SITES:
+                        return False
+                    item["node"] = identity.node
+                return item["node"] == identity.node
+
+        def buffer_body(self):
+            """Read the body now, outside keyrelay.lock, so a slow client can't stall the broker."""
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return False
+            if not 0 < size <= keyrelay.MAX_BODY:
+                return False
+            body = self.rfile.read(size)  # bounded by the socket timeout
+            if len(body) != size:
+                return False
+            self.rfile = io.BytesIO(body)
+            return True
 
     return Gated
 
 
-def serve(policy, resolve, bind):
-    """Start the gated form server on `bind` (a Tailscale address). Returns (server, base URL)."""
-    server = keyrelay.ThreadingHTTPServer((tailnet_address(bind), 0), None)
+def serve(policy, resolve, bind, self_node):
+    """Start the gated form server on `bind`. Returns (server, base URL).
+
+    `self_node(bind)` must return this node's StableID, which proves `bind` is this node's own
+    Tailscale address. whois of the bind address must name that same node; it is then denied, so
+    an agent on the broker machine can't load or submit the form through the 100.x address.
+    Raises ValueError, OSError (bind failed) or IdentityError; callers treat all as misconfigured.
+    """
+    bind = tailnet_address(bind)
+    server = keyrelay.ThreadingHTTPServer((bind, 0), None)
+    try:
+        local = self_node(bind)
+        if resolve(bind, server.server_port).node != local:
+            raise IdentityError("whois of the bind address is not this node")
+    except BaseException:
+        server.server_close()
+        raise
     authority = "%s:%d" % (bind, server.server_port)
-    server.RequestHandlerClass = gated_handler(policy, resolve, authority)
+    server.RequestHandlerClass = gated_handler(policy, resolve, authority, {local})
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, "http://" + authority

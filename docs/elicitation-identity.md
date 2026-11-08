@@ -18,6 +18,8 @@ Protect against:
   shared screen, or a compromised agent, and tries to read the form or inject a value.
 - **Other Tailnet members and tagged devices.** Shared users, other users on the Tailnet, and
   servers such as `ash`, `hil`, or `unraid` can reach the address.
+- **An agent on the broker machine.** A compromised local agent sees the link and can reach the
+  Mac's own 100.x address.
 - **Header spoofing.** A client sends `Tailscale-User-Login` (or `Tailscale_User_Login`) itself.
 - **DNS rebinding.** A web page in Cole's browser makes requests to the form's address.
 - **Replay and late use.** The link is reused after a value was submitted or claimed, or after it
@@ -29,7 +31,9 @@ Protect against:
 
 1. **Peer identity from Tailscale, not from the request.** In Tailnet mode
    (`KEYRELAY_ELICIT_BIND=100.x.y.z`), the form server binds only to this machine's Tailscale
-   IPv4 address (`100.64.0.0/10`; `0.0.0.0` and LAN addresses are refused). For every request it
+   IPv4 address. `0.0.0.0`, LAN addresses, and anything outside `100.64.0.0/10` are refused; an
+   in-range address must also bind, appear in `tailscale status --json` `Self.TailscaleIPs`, and
+   whois to `Self.ID`. For every request it
    runs `tailscale whois --json PEER_IP:PEER_PORT` on the TCP peer. That command wraps LocalAPI
    `/localapi/v0/whois`, which returns `Node` and `UserProfile`. Request headers are never used for
    identity.
@@ -37,21 +41,32 @@ Protect against:
    `KEYRELAY_ELICIT_ALLOW_LOGINS`, the node has no tags, and, if `KEYRELAY_ELICIT_ALLOW_NODES` is
    set, `Node.StableID` is in that list. Tagged devices are rejected because a tagged device has no
    user identity.
-3. **Fail closed.** A whois error, timeout, missing CLI, unparseable output, a missing user or node,
-   or a resolver exception returns 403. Tailnet mode with no allowlisted login, or with a bind
-   address outside the Tailnet range, returns `misconfigured` and the CLI fallback. It never falls
-   back to an ungated form.
-4. **Node pinning.** The first allowed node that loads a form owns that request. A submission from
-   any other node, even with the same login, returns 403.
-5. **Small surface.** Requests are created and claimed in-process. Over HTTP the gated server
+3. **The broker's own node is denied.** whois of a connection from the Mac to its own 100.x
+   address names the Mac's untagged node and Cole's login, so the allowlist alone would let a
+   local agent load and submit the form. `serve()` looks up the bind address once and refuses that
+   StableID, even if it is in `KEYRELAY_ELICIT_ALLOW_NODES`. Verified live on 2026-11-07: GET and
+   POST from this Mac to its own address return 403 with Cole's login allowlisted.
+4. **Fail closed.** A whois error, timeout, missing CLI, unparseable output, a missing user or node,
+   or a resolver exception returns 403. Tailnet mode with no allowlisted login, a bind address
+   outside the Tailnet range, a bind that fails, or a bind address that isn't this node's returns
+   `misconfigured` and the CLI fallback. It never falls back to an ungated form.
+5. **Node pinning.** The first allowed node to load or submit a form owns that request. Requests
+   from any other node, even with the same login, return 403. Only a request with no
+   `Sec-Fetch-Site` header, or with `none` or `same-origin`, may claim the pin, so a cross-site
+   subrequest from a page open on another of Cole's devices can't.
+6. **Small surface.** Requests are created and claimed in-process. Over HTTP the gated server
    serves only `GET /r/ID` and `POST /r/ID/submit`. `/`, `/health`, and `/api/*` return 403.
    `Host` must equal the exact `IP:port` authority, which is checked before whois runs.
-6. **One-time, short-lived, per-session link.** The request ID is 144 random bits. A request takes
-   one submission, is deleted when claimed, and expires after at most five minutes. Each MCP stdio
-   session is its own process with its own broker. Each tool call starts a broker on a new
-   ephemeral port, stops it when the call ends, and removes only its own request. A link can't
-   outlive or cross the tool call that created it.
-7. **Outcome only.** The tool returns `{outcome, reference, elicitationId}`, plus
+7. **One-time, short-lived link.** The request ID is 144 random bits. A request takes one
+   submission, is deleted when claimed, and expires after at most five minutes. Each MCP stdio
+   session is its own process. Each tool call starts a broker on a new ephemeral port, stops it
+   when the call ends, and removes its own request. A link can't outlive the tool call that
+   created it. Concurrent tool calls in one session share the request table, so while two calls
+   are open either server accepts either request ID; identity and pinning still apply.
+8. **Stalls can't wedge the call.** Handlers time out idle sockets after 10 seconds, the gated
+   handler reads the submission body before taking the broker lock, and the tool waits at most
+   one second for the lock per poll. Cancel and expiry still return a result and stop the server.
+9. **Outcome only.** The tool returns `{outcome, reference, elicitationId}`, plus
    `fake_value_matched` in this probe. The submitter's identity and rejected attempts are not
    reported to the agent.
 
@@ -77,9 +92,9 @@ Whois uses the WireGuard-authenticated peer address directly and needs no Serve 
 - **Cole's own devices.** Any device that whois attributes to an allowlisted login can open the
   form first and claim the pin, unless `KEYRELAY_ELICIT_ALLOW_NODES` limits which nodes may use it.
   A stolen, unlocked phone is Cole.
-- **Same-user processes on the broker machine.** They can connect to the 100.x address, which whois
-  attributes to this machine's node and Cole's login, or they can read process memory. This is the
-  same limit as the rest of Keyrelay.
+- **Same-user processes on the broker machine reading memory.** The broker's node is refused over
+  HTTP, but a same-user process can still read the MCP server's memory. This is the same limit as
+  the rest of Keyrelay.
 - **A compromised `tailscaled` or Tailscale control plane, or a hijacked identity-provider
   account.** Identity is only as strong as Tailscale's.
 - **Plain HTTP inside the Tailnet.** Traffic is encrypted by WireGuard, but the browser sees
@@ -95,14 +110,21 @@ Whois uses the WireGuard-authenticated peer address directly and needs no Serve 
 | `KEYRELAY_ELICIT_BIND` | This machine's Tailscale IPv4 address. If unset, the form is local-only on `127.0.0.1`. |
 | `KEYRELAY_ELICIT_ALLOW_LOGINS` | Comma-separated Tailscale logins. Required in Tailnet mode. |
 | `KEYRELAY_ELICIT_ALLOW_NODES` | Optional comma-separated node `StableID`s. |
-| `KEYRELAY_TAILSCALE` | Path to the tailscale CLI. With the macOS app, use the binary inside `Tailscale.app`. |
+| `KEYRELAY_TAILSCALE_BIN` | Optional path to the tailscale CLI. Default: `/Applications/Tailscale.app/Contents/MacOS/Tailscale` if present, else `tailscale` on `PATH`. The `/usr/local/bin/tailscale` shim crashes on macOS. |
 
 Clients without URL elicitation, and clients that decline it, still get the `npx keyrelay run` CLI
 fallback.
 
-## Not yet verified
+## Opening the link
 
-- Field names (`Node.StableID`, `Node.Tags`, `UserProfile.LoginName`) come from Tailscale's
-  `apitype.WhoIsResponse` and `tailcfg`. They have not been checked against a live `tailscale whois`
-  on this machine; the macOS CLI shim crashed here, and no Tailscale configuration was changed.
-- No real phone-to-Mac run has been done. Tests use a fake resolver on loopback.
+Because the broker's own node is denied, the form must be opened on another device, such as
+Cole's phone. Claude Code's URL prompt opens the link in the Mac's browser, which gets 403. Copy
+the link to the other device instead (for example with Universal Clipboard), then leave Claude
+Code waiting until the form is submitted. The first device to load the link owns it.
+
+## Verification
+
+- Field names (`Node.StableID`, `Node.Tags`, `UserProfile.LoginName`, and `status` `Self.ID`,
+  `Self.TailscaleIPs`) were checked against live `tailscale whois --json` and `status --json` on
+  this Mac (Tailscale 1.104.4, app binary). `Self.ID` equals whois `Node.StableID`.
+- Not yet done: a real phone-to-Mac run. Tests use a fake resolver on loopback.
