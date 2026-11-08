@@ -22,6 +22,12 @@ Client check, 2026-11-01 (fake value, local broker):
 
 Env: KEYRELAY_PROBE_LOG=path appends the client's initialize capabilities as JSON lines
 (never values). KEYRELAY_PROBE_TTL=seconds shortens the request lifetime for tests.
+
+Tailnet mode (docs/elicitation-identity.md): KEYRELAY_ELICIT_BIND=<this machine's 100.x address>
+serves the form there instead of on 127.0.0.1, and only to a peer that `tailscale whois` attributes
+to a login in KEYRELAY_ELICIT_ALLOW_LOGINS (comma-separated, required) and, if set, a node StableID
+in KEYRELAY_ELICIT_ALLOW_NODES. KEYRELAY_TAILSCALE names the tailscale CLI. Misconfiguration
+fails closed to the CLI fallback.
 """
 
 import json
@@ -34,7 +40,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import keyrelay  # noqa: E402
+import tailnet_identity  # noqa: E402
 
 FAKE_VALUE = "FAKE-TEST-VALUE"
 TOOL = "fake_keyrelay_handoff"
@@ -73,28 +81,69 @@ def supports_url_mode():
     return isinstance(elicitation, dict) and isinstance(elicitation.get("url"), dict)
 
 
-def handoff(call_id):
+def local_broker():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), keyrelay.handler_factory())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, "http://127.0.0.1:%d" % server.server_port
+
+
+def configured_broker():
+    """Local loopback broker by default; the identity-gated Tailnet broker when KEYRELAY_ELICIT_BIND is set.
+
+    Raises ValueError on an incomplete Tailnet configuration so the caller fails closed."""
+    bind = os.environ.get("KEYRELAY_ELICIT_BIND")
+    if not bind:
+        return local_broker()
+    policy = tailnet_identity.Policy(os.environ.get("KEYRELAY_ELICIT_ALLOW_LOGINS", "").split(","),
+                                     os.environ.get("KEYRELAY_ELICIT_ALLOW_NODES", "").split(","))
+    resolve = tailnet_identity.TailscaleWhois(os.environ.get("KEYRELAY_TAILSCALE", "tailscale"))
+    return tailnet_identity.serve(policy, resolve, bind)
+
+
+def open_request(ttl):
+    """Create the request in-process: no create/claim API is reachable over HTTP in Tailnet mode."""
+    request_id = secrets.token_urlsafe(18)
+    with keyrelay.lock:
+        keyrelay.pending[request_id] = {
+            "token": secrets.token_urlsafe(32), "secret": None, "status": "waiting",
+            "expires": time.monotonic() + ttl, "fields": [], "target": "FAKE_TOKEN",
+            "command": "(MCP probe: the value is checked against the fake and discarded; no command runs)",
+            "note": "Keyrelay URL-elicitation probe. Enter " + FAKE_VALUE + " only. Never enter a real secret here."}
+    return request_id
+
+
+def take_if_ready(request_id):
+    """Return ("ready", value) once, ("waiting", None), or ("missing", None) after expiry."""
+    with keyrelay.lock:
+        item = keyrelay.pending.get(request_id)
+        if item is None or item["expires"] < time.monotonic():
+            keyrelay.pending.pop(request_id, None)
+            return "missing", None
+        if item["status"] != "ready":
+            return "waiting", None
+        del keyrelay.pending[request_id]
+        return "ready", item["secret"]
+
+
+def handoff(call_id, broker=configured_broker):
     cancelled = lambda: call_id in state["cancelled"]  # noqa: E731
     if not supports_url_mode():
         return {"outcome": "unsupported_client", "fallback": FALLBACK}
     ttl = max(1, min(keyrelay.TTL, int(os.environ.get("KEYRELAY_PROBE_TTL", keyrelay.TTL))))
-    server = ThreadingHTTPServer(("127.0.0.1", 0), keyrelay.handler_factory())
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = "http://127.0.0.1:%d" % server.server_port
     try:
-        created = keyrelay.api(base + "/api/requests", "POST", {
-            "command": "(MCP probe: the value is checked against the fake and discarded; no command runs)",
-            "target": "FAKE_TOKEN",
-            "note": "Keyrelay URL-elicitation probe. Enter " + FAKE_VALUE + " only. Never enter a real secret here."})
-        request_id, token = created["id"], created["token"]
-        with keyrelay.lock:
-            keyrelay.pending[request_id]["expires"] = time.monotonic() + ttl
+        server, base = broker()
+    except ValueError:
+        # Tailnet mode asked for but not fully configured: never fall back to an ungated form.
+        return {"outcome": "misconfigured", "fallback": FALLBACK}
+    request_id = None
+    try:
+        request_id = open_request(ttl)
         deadline = time.monotonic() + ttl
         # elicitationId is separate from the broker request id: the URL is the only capability.
         elicitation_id = secrets.token_urlsafe(12)
         response = ask_client("elicitation/create", {
             "mode": "url",
-            "message": "Keyrelay probe: open this one-time local form and enter the fake test value. "
+            "message": "Keyrelay probe: open this one-time form and enter the fake test value. "
                        "The value goes to Keyrelay only, never to the assistant.",
             "url": base + "/r/" + request_id,
             "elicitationId": elicitation_id}, cancelled, ttl)
@@ -112,24 +161,23 @@ def handoff(call_id):
             # Codex 0.160.0 declares elicitation.url but answers decline/cancel without showing
             # anything, so the capability alone can't route to the CLI: always offer it.
             return dict(result, outcome="declined" if action == "decline" else "cancelled", fallback=FALLBACK)
-        status = "waiting"
-        while status != "ready":
+        while True:
+            status, value = take_if_ready(request_id)
+            if status == "ready":
+                break
             if cancelled() or time.monotonic() >= deadline or status == "missing":
                 complete()
                 return dict(result, outcome="cancelled" if cancelled() else "expired")
             time.sleep(0.25)
-            try:
-                status = keyrelay.api(base + "/api/requests/" + request_id, token=token)["status"]
-            except RuntimeError:
-                status = "missing"
-        matched = keyrelay.api(base + "/api/requests/" + request_id, "POST", {}, token=token)["secret"] == FAKE_VALUE
+        matched = value == FAKE_VALUE
         complete()
         return dict(result, outcome="completed", fake_value_matched=matched)
     finally:
         server.shutdown()
         server.server_close()
-        with keyrelay.lock:
-            keyrelay.pending.clear()
+        if request_id:
+            with keyrelay.lock:
+                keyrelay.pending.pop(request_id, None)
 
 
 def log_handshake(params):
