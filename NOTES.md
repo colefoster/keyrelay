@@ -34,7 +34,10 @@ read or modified. No release, push, upload, paid API call, or public service.
 2. Agree on a feasible protection claim. For strict no-transcript storage, keep
    credentials out at the source using Keyrelay, or change the host's persistence
    boundary. Hooks alone cannot satisfy that claim.
-3. Pin and test an actual Claude Code version, without live credentials or LLM
+3. Live test done once on Claude Code 2.1.319 (see `docs/live-hook-test.md`): prompt
+   block, Bash/Read replacement, and UserPromptSubmit failure blocking work; PostToolUse
+   crash/timeout fails open and oversized output is persisted raw. Still open: MCP
+   results, parallel hooks, version gate. Original item: pin and test an actual Claude Code version, without live credentials or LLM
    charges: validate Bash, Read, other built-ins, MCP text/structured results,
    output schemas, parallel hooks, invalid/oversized inputs, timeout/crash paths,
    and the on-disk artifacts. Establish an explicit version compatibility gate.
