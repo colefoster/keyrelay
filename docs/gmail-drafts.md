@@ -1,5 +1,11 @@
 # Drafts-only Gmail for agents (prototype)
 
+> **Before install (decision for Cole).** The grant is a plain `0600` JSON file holding the OAuth client secret and
+> refresh token. The `gmail.compose` scope also allows sending, and this server's drafts-only limit exists only
+> inside its own process. Any agent or process running as the same OS user can read the file and send mail as you,
+> bypassing the server entirely. The code can't fix that; the grant storage needs a decision (for example a separate
+> OS user or a Keyrelay-held grant the agent can't read) before this is installed.
+
 Agents get capabilities, not tokens. [`integrations/gmail_drafts/server.py`](../integrations/gmail_drafts/server.py)
 is a local MCP server that holds a Google OAuth grant and gives an agent exactly two tools:
 
@@ -22,10 +28,12 @@ followed, and proxy settings from the environment are ignored. Credentials never
 tool results and errors never contain them.
 
 Header arguments (`to`, `cc`, `bcc`, `subject`) are single-line plain text. The server rejects RFC 2047
-encoded-words (`=?`), address groups (`:` or `;`), and control characters, and re-renders each address list.
-Address arguments also reject backslashes, parenthesized comments, `@` in display names, and internationalized
-(non-ASCII) addresses. After
-building the message, it checks that the only headers are `To`, `Cc`, `Bcc`, `Subject`, `Content-Type`,
+encoded-words (`=?`), address groups (`:` or `;`), and control characters. Address lists are re-rendered as bare
+addresses: display names are dropped, so look-alike characters such as a fullwidth `＠` or header folding can't make
+a mail client show a different recipient than the one that receives the draft. Address arguments also reject
+backslashes, parenthesized comments, `@` in display names, and internationalized (non-ASCII) addresses. After
+building the message, it re-parses the serialized To, Cc and Bcc headers and refuses unless they hold exactly the
+validated addresses. It also checks that the only headers are `To`, `Cc`, `Bcc`, `Subject`, `Content-Type`,
 `Content-Transfer-Encoding`, and `MIME-Version`, each at most once, and that the message is a single `text/plain`
 part. Non-ASCII text is still allowed; the server encodes it itself.
 
@@ -73,8 +81,8 @@ Open the link and enter the three values. The `store` step checks that the grant
 the token's scope is exactly `gmail.compose`; a grant that also carries `https://mail.google.com/` or any other
 scope is refused. It then writes the grant to `~/.config/keyrelay/gmail-drafts.json` with mode `0600`, atomically,
 and prints only the path. It refuses to overwrite an existing grant or write through a symlink; delete the file
-first to replace it. Use `--credentials PATH` (after `store`) or the
-`GMAIL_DRAFTS_CREDENTIALS` environment variable for another location. Then close the Playground tab.
+first to replace it. Pass `--credentials PATH` (after `store`, and in the server's registered command) for another
+location; there is no environment-variable override. Then close the Playground tab.
 
 The MCP server refers to the grant only by that path. Agents never receive it as an argument.
 
