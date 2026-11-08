@@ -63,6 +63,21 @@ Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md]
 python3 -m unittest discover -s tests
 ```
 
+### Install the hook
+
+One command from a checkout. It defaults to a dry run that prints the exact diff and
+changes nothing:
+
+```sh
+python3 hooks/install.py                    # dry run against ~/.claude/settings.json
+python3 hooks/install.py --apply            # merge it in (timestamped backup first)
+python3 hooks/install.py --uninstall --apply  # remove only Keyrelay's entries
+```
+
+`--settings PATH` targets another file. The hook is referenced in place, so keep the
+checkout where it is. Re-running is safe, and invalid JSON is never overwritten. Restart
+Claude Code afterwards. Read the limitations below first.
+
 ### Draft Claude Code secret hook
 
 The optional source-checkout prototype in [`hooks/`](hooks/) blocks recognizable
