@@ -14,14 +14,14 @@ Tailnet. Then the URL alone must not let anyone else submit a value.
 
 Protect against:
 
-- **Leaked URL.** Someone other than Cole gets the link, for example from a log, a transcript, a
+- **Leaked URL.** Someone other than the owner gets the link, for example from a log, a transcript, a
   shared screen, or a compromised agent, and tries to read the form or inject a value.
 - **Other Tailnet members and tagged devices.** Shared users, other users on the Tailnet, and
-  servers such as `ash`, `hil`, or `unraid` can reach the address.
+  servers on the same tailnet can reach the address.
 - **An agent on the broker machine.** A compromised local agent sees the link and can reach the
   Mac's own 100.x address.
 - **Header spoofing.** A client sends `Tailscale-User-Login` (or `Tailscale_User_Login`) itself.
-- **DNS rebinding.** A web page in Cole's browser makes requests to the form's address.
+- **DNS rebinding.** A web page in the owner's browser makes requests to the form's address.
 - **Replay and late use.** The link is reused after a value was submitted or claimed, or after it
   expired.
 - **The agent learning the value.** The tool result and every MCP message carry only an outcome
@@ -40,16 +40,16 @@ Protect against:
 2. **Allowlist.** The peer is allowed only when `UserProfile.LoginName` is in
    `KEYRELAY_ELICIT_ALLOW_LOGINS`, the node has no tags, and `Node.StableID` is in
    `KEYRELAY_ELICIT_ALLOW_NODES`, which is required and non-empty. A login alone would admit any
-   untagged node on Cole's login, such as another household phone signed in as Cole, or a PC the
+   untagged node on the owner's login, such as another household phone signed in as the owner, or a PC the
    broker machine can reach over ssh. List only the specific device StableIDs that should open
    the form (for example the phone). Get them from `tailscale status --json` (`Self.ID` and
    `Peer[*].ID`). Tagged devices are rejected because a tagged device has no
    user identity.
 3. **The broker's own node is denied.** whois of a connection from the Mac to its own 100.x
-   address names the Mac's untagged node and Cole's login, so the allowlist alone would let a
+   address names the Mac's untagged node and the owner's login, so the allowlist alone would let a
    local agent load and submit the form. `serve()` looks up the bind address once and refuses that
    StableID, even if it is in `KEYRELAY_ELICIT_ALLOW_NODES`. Verified live on 2026-11-07: GET and
-   POST from this Mac to its own address return 403 with Cole's login allowlisted.
+   POST from this Mac to its own address return 403 with the owner's login allowlisted.
 4. **Fail closed.** A whois error, timeout, missing CLI, unparseable output, a missing user or node,
    or a resolver exception returns 403. Tailnet mode with no allowlisted login, no allowlisted node, a bind address
    outside the Tailnet range, a bind that fails, or a bind address that isn't this node's returns
@@ -57,7 +57,7 @@ Protect against:
 5. **Node pinning.** The first allowed node to load or submit a form owns that request. Requests
    from any other node, even with the same login, return 403. Only a request with no
    `Sec-Fetch-Site` header, or with `none` or `same-origin`, may claim the pin, so a cross-site
-   subrequest from a page open on another of Cole's devices can't.
+   subrequest from a page open on another of the owner's devices can't.
 6. **Small surface.** Requests are created and claimed in-process. Over HTTP the gated server
    serves only `GET /r/ID` and `POST /r/ID/submit`. `/`, `/health`, and `/api/*` return 403.
    `Host` must equal the exact `IP:port` authority, which is checked before whois runs.
@@ -94,9 +94,9 @@ Whois uses the WireGuard-authenticated peer address directly and needs no Serve 
 
 ## What it does not protect against
 
-- **Cole's own devices.** Any device that whois attributes to an allowlisted login can open the
+- **The owner's own devices.** Any device that whois attributes to an allowlisted login can open the
   form first and claim the pin, if it is on the node allowlist.
-  A stolen, unlocked phone is Cole.
+  A stolen, unlocked phone is the owner.
 - **Same-user processes on the broker machine reading memory.** The broker's node is refused over
   HTTP, but a same-user process can still read the MCP server's memory. This is the same limit as
   the rest of Keyrelay.
@@ -123,7 +123,7 @@ fallback.
 ## Opening the link
 
 Because the broker's own node is denied, the form must be opened on another device, such as
-Cole's phone. Claude Code's URL prompt opens the link in the Mac's browser, which gets 403. Copy
+the owner's phone. Claude Code's URL prompt opens the link in the Mac's browser, which gets 403. Copy
 the link to the other device instead (for example with Universal Clipboard), then leave Claude
 Code waiting until the form is submitted. The first device to load the link owns it.
 

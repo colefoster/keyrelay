@@ -22,13 +22,13 @@ import keyrelay  # noqa: E402
 import mcp_url_elicitation as probe  # noqa: E402
 import tailnet_identity as ti  # noqa: E402
 
-OWNER = ti.Identity("cole@example.com", "nPHONE1CNTRL", False)
-OWNER_LAPTOP = ti.Identity("cole@example.com", "nLAPTOP1CNTRL", False)
+OWNER = ti.Identity("owner@example.com", "nPHONE1CNTRL", False)
+OWNER_LAPTOP = ti.Identity("owner@example.com", "nLAPTOP1CNTRL", False)
 STRANGER = ti.Identity("mallory@example.com", "nMALLORY1CNTRL", False)
 TAGGED = ti.Identity("tagged-devices", "nSERVER1CNTRL", True)
 # A tagged node whose whois still names an allowlisted login must not pass on the login alone.
-TAGGED_OWNER = ti.Identity("cole@example.com", "nSERVER2CNTRL", True)
-BROKER_NODE = ti.Identity("cole@example.com", "nMAC1CNTRL", False)
+TAGGED_OWNER = ti.Identity("owner@example.com", "nSERVER2CNTRL", True)
+BROKER_NODE = ti.Identity("owner@example.com", "nMAC1CNTRL", False)
 
 
 class FakeWhois:
@@ -79,7 +79,7 @@ def stall(base, path):
 class GatedFormTest(unittest.TestCase):
     def setUp(self):
         self.whois = FakeWhois()
-        self.server, self.base = gated_server(ti.Policy(["Cole@Example.com"]), self.whois)
+        self.server, self.base = gated_server(ti.Policy(["Owner@Example.com"]), self.whois)
         self.request_id = probe.open_request(60)
 
     def tearDown(self):
@@ -118,7 +118,7 @@ class GatedFormTest(unittest.TestCase):
 
     def test_stalled_body_does_not_hold_the_lock(self):
         with patch.object(ti, "SOCKET_TIMEOUT", 1):
-            self.server.RequestHandlerClass = ti.gated_handler(ti.Policy(["cole@example.com"]), self.whois,
+            self.server.RequestHandlerClass = ti.gated_handler(ti.Policy(["owner@example.com"]), self.whois,
                                                                urllib.parse.urlsplit(self.base).netloc)
         sock = stall(self.base, "/r/%s/submit" % self.request_id)
         try:
@@ -141,7 +141,7 @@ class GatedFormTest(unittest.TestCase):
     def test_resolver_bug_fails_closed(self):
         def broken(ip, port):
             raise KeyError("bug")
-        self.server.RequestHandlerClass = ti.gated_handler(ti.Policy(["cole@example.com"]), broken,
+        self.server.RequestHandlerClass = ti.gated_handler(ti.Policy(["owner@example.com"]), broken,
                                                            urllib.parse.urlsplit(self.base).netloc)
         self.assertEqual(self.submit(), 403)
 
@@ -187,13 +187,13 @@ class GatedFormTest(unittest.TestCase):
         self.assertEqual(self.submit(), 200)
 
     def test_node_allowlist(self):
-        policy = ti.Policy(["cole@example.com"], ["nPHONE1CNTRL"])
+        policy = ti.Policy(["owner@example.com"], ["nPHONE1CNTRL"])
         self.assertTrue(policy.allows(OWNER))
         self.assertFalse(policy.allows(OWNER_LAPTOP))
 
     def test_policy_rejects_tagged_node_with_allowlisted_login(self):
-        self.assertFalse(ti.Policy(["cole@example.com"]).allows(TAGGED_OWNER))
-        self.assertFalse(ti.Policy(["cole@example.com"], [TAGGED_OWNER.node]).allows(TAGGED_OWNER))
+        self.assertFalse(ti.Policy(["owner@example.com"]).allows(TAGGED_OWNER))
+        self.assertFalse(ti.Policy(["owner@example.com"], [TAGGED_OWNER.node]).allows(TAGGED_OWNER))
 
 
 class ServeTest(unittest.TestCase):
@@ -201,7 +201,7 @@ class ServeTest(unittest.TestCase):
 
     def serve(self, self_node, whois):
         with patch.object(ti, "tailnet_address", lambda bind: "127.0.0.1"):
-            return ti.serve(ti.Policy(["cole@example.com"]), whois, "127.0.0.1", self_node)
+            return ti.serve(ti.Policy(["owner@example.com"]), whois, "127.0.0.1", self_node)
 
     def test_broker_node_is_denied_other_owner_node_allowed(self):
         whois = FakeWhois(BROKER_NODE)
@@ -250,7 +250,7 @@ class PolicyAndConfigTest(unittest.TestCase):
 
     def test_tailnet_mode_without_node_allowlist_fails_closed(self):
         for nodes in (None, "", " , "):
-            env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com"}
+            env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "owner@example.com"}
             if nodes is not None:
                 env["KEYRELAY_ELICIT_ALLOW_NODES"] = nodes
             run = Mock(side_effect=AssertionError("tailscale must not run"))
@@ -266,7 +266,7 @@ class PolicyAndConfigTest(unittest.TestCase):
 
     def test_unbindable_address_fails_closed(self):
         # In range but not an address of this machine: bind() raises OSError before any tailscale call.
-        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com",
+        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "owner@example.com",
                "KEYRELAY_ELICIT_ALLOW_NODES": "nPHONE1CNTRL"}
         run = Mock(side_effect=AssertionError("tailscale must not run"))
         with patch.dict("os.environ", env), patch.dict(probe.state, {"caps": {"elicitation": {"url": {}}}}), \
@@ -275,7 +275,7 @@ class PolicyAndConfigTest(unittest.TestCase):
             send.assert_not_called()
 
     def test_configured_broker_uses_resolved_binary(self):
-        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com",
+        env = {"KEYRELAY_ELICIT_BIND": "100.101.102.103", "KEYRELAY_ELICIT_ALLOW_LOGINS": "owner@example.com",
                "KEYRELAY_ELICIT_ALLOW_NODES": "nPHONE1CNTRL"}
         seen = []
 
@@ -291,7 +291,7 @@ class PolicyAndConfigTest(unittest.TestCase):
         self.assertEqual(seen, [("/opt/ts/tailscale", True), ("/resolved/tailscale", True)])
 
     def test_bad_bind_address_fails_closed(self):
-        env = {"KEYRELAY_ELICIT_BIND": "0.0.0.0", "KEYRELAY_ELICIT_ALLOW_LOGINS": "cole@example.com"}
+        env = {"KEYRELAY_ELICIT_BIND": "0.0.0.0", "KEYRELAY_ELICIT_ALLOW_LOGINS": "owner@example.com"}
         with patch.dict("os.environ", env), patch.dict(probe.state, {"caps": {"elicitation": {"url": {}}}}), \
                 patch.object(probe, "send") as send:
             result = probe.handoff("call")
@@ -378,9 +378,9 @@ class WhoisParsingTest(unittest.TestCase):
 
     def test_parses_user_and_node(self):
         out = json.dumps({"Node": {"StableID": "nPHONE1CNTRL", "Name": "phone.example.ts.net."},
-                          "UserProfile": {"LoginName": "Cole@Example.com", "DisplayName": "C"}})
+                          "UserProfile": {"LoginName": "Owner@Example.com", "DisplayName": "C"}})
         whois, calls = self.whois(out)
-        self.assertEqual(whois("100.64.0.9", 51515), ti.Identity("cole@example.com", "nPHONE1CNTRL", False))
+        self.assertEqual(whois("100.64.0.9", 51515), ti.Identity("owner@example.com", "nPHONE1CNTRL", False))
         self.assertEqual(calls, [["tailscale", "whois", "--json", "100.64.0.9:51515"]])
 
     def test_tagged_node(self):
@@ -463,7 +463,7 @@ class StalledBrokerHandoffTest(unittest.TestCase):
         self.assertEqual(outcome["outcome"], "cancelled")
 
     def test_gated_mode_stalled_submit_still_expires(self):
-        broker = lambda: gated_server(ti.Policy(["cole@example.com"]), FakeWhois())  # noqa: E731
+        broker = lambda: gated_server(ti.Policy(["owner@example.com"]), FakeWhois())  # noqa: E731
         outcome = self.run_handoff(broker, lambda path: path + "/submit", lambda: None)
         self.assertEqual(outcome["outcome"], "expired")
 
@@ -480,7 +480,7 @@ class HandoffThroughGateTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.outcome = {}
-        broker = lambda: gated_server(ti.Policy(["cole@example.com"]), self.whois)  # noqa: E731
+        broker = lambda: gated_server(ti.Policy(["owner@example.com"]), self.whois)  # noqa: E731
         self.thread = threading.Thread(target=lambda: self.outcome.update(probe.handoff("call-1", broker)), daemon=True)
         self.thread.start()
         self.elicitation = self.sent.get(timeout=5)
@@ -512,7 +512,7 @@ class HandoffThroughGateTest(unittest.TestCase):
             sent.append(self.sent.get())
         self.assertEqual([m["method"] for m in sent], ["notifications/elicitation/complete"])
         self.assertNotIn("FAKE-TEST-VALUE", json.dumps(self.outcome) + json.dumps(sent))
-        self.assertNotIn("cole@example.com", json.dumps(self.outcome))
+        self.assertNotIn("owner@example.com", json.dumps(self.outcome))
         self.assertEqual(keyrelay.pending, {})
 
     def test_stranger_with_leaked_url_cannot_inject(self):

@@ -1,6 +1,6 @@
 # Drafts-only Gmail for agents (prototype)
 
-> **Before install (decision for Cole).** The grant is a plain `0600` JSON file holding the OAuth client secret and
+> **Before install (owner decision).** The grant is a plain `0600` JSON file holding the OAuth client secret and
 > refresh token. The `gmail.compose` scope also allows sending, and this server's drafts-only limit exists only
 > inside its own process. Any agent or process running as the same OS user can read the file and send mail as you,
 > bypassing the server entirely. The code can't fix that; the grant storage needs a decision (for example a separate
