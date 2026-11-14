@@ -71,7 +71,9 @@ npx keyrelay run --url https://your-broker.your-tailnet.ts.net --env DEMO_TOKEN 
 
 The broker accepts a request only when `Host` matches `--host` (ignoring letter case) and Tailscale Serve identifies
 the user as `--email`. `--auth serve` trusts the `Tailscale-User-Login` header, so it is safe only behind Tailscale
-Serve, which replaces any copy a client sends; keep the broker bound to localhost. **Don't use Tailscale
+Serve, which replaces any copy a client sends; keep the broker bound to localhost. **Both modes trust every local
+process:** anything on the host can connect over loopback and send its own identity header (`Tailscale-User-Login`
+here, `X-Real-IP` in whois mode), so run the broker only on a machine with no untrusted users or processes. **Don't use Tailscale
 Funnel or a public reverse proxy.** The secret still goes to the command on the machine that runs `keyrelay run`.
 
 ### Behind your own reverse proxy: `--auth whois`
@@ -85,8 +87,7 @@ keyrelay serve --email you@example.com --auth whois --host your-broker.example.c
 The broker runs `tailscale whois` on the `X-Real-IP` address and accepts only `--email`. It never reads
 `Tailscale-User-Login` in this mode. The proxy must overwrite `X-Real-IP` with the connecting address, send a fixed
 `Host`, and listen only on the Tailnet. Without `--host`, whois mode expects `key.colefoster.ca`, the author's
-deployment. **Whois mode trusts every local process:** anything on the host can connect to the broker over loopback
-and send its own `X-Real-IP`, so run it only on a machine where no untrusted user or process runs.
+deployment. As in serve mode, any local process can connect over loopback and send its own `X-Real-IP`.
 
 ### Run it as a service
 

@@ -273,9 +273,14 @@ def handler_factory(allowed_email=None, host=None, auth="serve"):
         def route(self):
             if not self.authorized():
                 return reply(self, 403, {"error": "Local access denied" if allowed_email is None else "Tailscale user is not allowed"})
-            origin = self.headers.get("Origin")
-            if self.command == "POST" and origin and urllib.parse.urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
-                return reply(self, 403, {"error": "Invalid origin"})
+            origin, host_header = self.headers.get("Origin"), self.headers.get("Host")
+            if self.command == "POST" and origin:
+                try:
+                    same = host_header is not None and urllib.parse.urlsplit(origin).netloc.lower() == host_header.lower()
+                except ValueError:
+                    same = False
+                if not same:
+                    return reply(self, 403, {"error": "Invalid origin"})
             path = urllib.parse.urlsplit(self.path).path
             if self.command == "GET" and path == "/":
                 return reply(self, 200, home_page(), "text/html; charset=utf-8")

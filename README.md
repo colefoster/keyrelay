@@ -59,9 +59,10 @@ Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md]
 
 ## Upgrading
 
-- **`serve` now requires `--auth serve` or `--auth whois`.** Behind Tailscale Serve, add `--auth serve` to an
-  existing `keyrelay serve --email ... --host ...` command or unit. Behind your own reverse proxy, use
-  `--auth whois`; see [usage](docs/usage.md).
+- **From the release after 0.1.6, `serve` requires `--auth serve` or `--auth whois`.** 0.1.6 rejects `--auth`,
+  so update `keyrelay.py` and the service unit together. Behind Tailscale Serve, add `--auth serve` to an existing
+  `keyrelay serve --email ... --host ...` command or unit. Behind your own reverse proxy, use `--auth whois`; see
+  [Usage](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md).
 
 ## Development
 
