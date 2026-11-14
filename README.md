@@ -22,10 +22,10 @@ Open the printed link, enter anything, and select **Send once**. `printenv` prin
 
 `keyrelay run --env NAME` asks you for the secret, then `-- your command` runs with it as `$NAME`.
 Use `--stdin` instead for tools that read the secret from standard input.
-The approval page shows the command's resolved path, working directory, and lookup variables such as
-`PYTHONPATH`, with control characters escaped. Keyrelay removes code-injection variables (`DYLD_*`, `LD_*`,
-`NODE_OPTIONS`, `BASH_ENV`, `PERL5OPT`, `RUBYOPT`, `ZDOTDIR`, `PYTHONUSERBASE`, `GIT_CONFIG_PARAMETERS`,
-`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`) from the command's environment and names them on stderr.
+The command runs with a minimal environment: `PATH`, your account's `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
+`TERM`, `TZ`, and the secret. The approval page shows its resolved path, working directory, `HOME`, every PATH
+directory your account can write, and any variable added with `--pass-env NAME`
+([details](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md#the-commands-environment)).
 
 ## Use with a coding agent
 
@@ -40,7 +40,7 @@ Add this to your agent instructions:
 3. Keyrelay hands the key to that command once and returns its exit status and output, with the key replaced by
    `[REDACTED]`.
 
-One standard-library Python file (under 450 lines, no dependencies) plus a small npm launcher. Runs locally, no
+One standard-library Python file (about 600 lines, no dependencies) plus a small npm launcher. Runs locally, no
 account. Multiple fields, sign-in flows, and a Tailscale broker for entering keys from your phone are in
 [Usage](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md).
 

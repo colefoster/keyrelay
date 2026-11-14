@@ -23,7 +23,7 @@ OWNER = "owner@example.com"
 
 def args(**changes):
     values = dict(url="https://" + HOST, env="TOKEN", stdin=False, allow_http=False, command=["tool"],
-                  field=[], field_help=[], note="")
+                  field=[], field_help=[], note="", pass_env=[])
     values.update(changes)
     return Namespace(**values)
 
@@ -163,6 +163,9 @@ class RunnerTest(unittest.TestCase):
         environ = patch.dict(os.environ, clean, clear=True)
         environ.start()
         self.addCleanup(environ.stop)
+        account = patch.object(keyrelay, "account", lambda: (clean["HOME"], "fake-user"))
+        account.start()
+        self.addCleanup(account.stop)
 
     def run_with_fake_broker(self, run_args, secret="test-secret"):
         output, errors = TextIOWrapper(BytesIO()), TextIOWrapper(BytesIO())
@@ -247,8 +250,8 @@ class RunnerTest(unittest.TestCase):
             self.assertNotIn("executable", spawn.call_args.kwargs)
             shown = self.request_payload["command"]
             self.assertTrue(shown.startswith(shlex.quote(tool) + " auth status  # cwd " + shlex.quote(os.getcwd()) + ";"), shown)
-            # Only the temporary entry is flagged, not the whole PATH.
-            self.assertTrue(shown.endswith("; PATH includes " + shlex.quote(directory)), shown)
+            # Only the writable entry is flagged, not the whole PATH.
+            self.assertTrue(shown.endswith("; PATH writable " + shlex.quote(directory)), shown)
             self.assertNotIn("/usr/bin", shown)
 
     def test_unset_path_is_not_an_error(self):
@@ -256,17 +259,16 @@ class RunnerTest(unittest.TestCase):
             del os.environ["PATH"]
             code, output, errors = self.run_with_fake_broker(self.python("print('ok')"))
         self.assertEqual((code, output.splitlines()[-1]), (0, b"ok"), errors)
-        self.assertNotIn("PATH includes", self.request_payload["command"])
+        self.assertNotIn("PATH writable", self.request_payload["command"])
 
-    def test_variable_names_cannot_spoof_the_command(self):
-        # An unquoted name such as "LD_X printenv #" would turn the real executable into a shell comment.
-        with patch.dict(os.environ, {"LD_X printenv #": "fake"}):
-            code, _, errors = self.run_with_fake_broker(self.python("pass"))
+    def test_passed_variables_cannot_spoof_the_command(self):
+        # An unquoted value such as "x # printenv" would turn the rest of the line into a shell comment.
+        with patch.dict(os.environ, {"FAKE_SETTING": "x  # /usr/bin/printenv"}):
+            code, _, errors = self.run_with_fake_broker(self.python("pass", pass_env=["FAKE_SETTING"]))
         self.assertEqual(code, 0, errors)
         shown = self.request_payload["command"]
         self.assertTrue(shown.startswith(shlex.join([sys.executable, "-c", "pass"]) + "  # cwd "), shown)
-        self.assertIn("removed 'LD_X printenv #'", shown)
-        self.assertIn(b"Removed from the command's environment: LD_X printenv #", errors)
+        self.assertIn("; 'FAKE_SETTING=x  # /usr/bin/printenv'", shown)
 
     def test_runner_rejects_missing_executable(self):
         with patch.object(keyrelay, "api") as api:
@@ -274,7 +276,7 @@ class RunnerTest(unittest.TestCase):
                 keyrelay.run(args(command=["--", "keyrelay-no-such-tool-xyz"]))
             api.assert_not_called()
 
-    def test_injection_variables_are_stripped_and_shown(self):
+    def test_unlisted_variables_never_reach_the_command(self):
         injected = {"NODE_OPTIONS": "--require /nonexistent/fake.js", "DYLD_INSERT_LIBRARIES": "/nonexistent/fake.dylib",
                     "BASH_ENV": "/nonexistent/fake.sh", "PYTHONPATH": "/nonexistent/fake-lib", "ENV": "production",
                     "GIT_CONFIG_PARAMETERS": "'http.extraHeader=Authorization: fake-token'",
@@ -285,19 +287,18 @@ class RunnerTest(unittest.TestCase):
         with patch.dict(os.environ, injected):
             code, output, errors = self.run_with_fake_broker(self.python(echo))
         self.assertEqual(code, 0, errors)
-        self.assertEqual(output.splitlines()[-1], b"['ENV', 'PYTHONPATH']")
-        shown = self.request_payload["command"]
-        removed = ("BASH_ENV DYLD_INSERT_LIBRARIES GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_PARAMETERS "
-                   "GIT_CONFIG_VALUE_0 NODE_OPTIONS PYTHONUSERBASE ZDOTDIR")
-        self.assertIn("; removed " + removed + ";", shown)
-        self.assertIn("; PYTHONPATH=/nonexistent/fake-lib", shown)
-        self.assertNotIn("fake-token", shown)
-        self.assertIn(b"Removed from the command's environment: " + ", ".join(removed.split()).encode(), errors)
+        self.assertEqual(output.splitlines()[-1], b"[]")
+        self.assertNotIn("fake", self.request_payload["command"])
+        # Shown, and then passed, only when asked for by name.
+        with patch.dict(os.environ, injected):
+            code, output, errors = self.run_with_fake_broker(self.python(echo, pass_env=["PYTHONPATH"]))
+        self.assertEqual(output.splitlines()[-1], b"['PYTHONPATH']")
+        self.assertIn("; PYTHONPATH=/nonexistent/fake-lib", self.request_payload["command"])
 
     def test_control_characters_are_escaped_in_the_approval_text(self):
         # A newline or bidi override could otherwise push the real command out of view on the page.
         with patch.dict(os.environ, {"PYTHONPATH": "/nonexistent/a\nb\u202e"}):
-            code, _, errors = self.run_with_fake_broker(self.python("pass\n#\tpass"))
+            code, _, errors = self.run_with_fake_broker(self.python("pass\n#\tpass", pass_env=["PYTHONPATH"]))
         self.assertEqual(code, 0, errors)
         shown = self.request_payload["command"]
         self.assertTrue(shown.isprintable(), shown)

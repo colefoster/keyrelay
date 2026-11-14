@@ -12,7 +12,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -32,14 +31,16 @@ MIN_REDACT = 4
 REQUEST_TIMEOUT = 10
 # Default Host for --auth whois: the author's reverse-proxy deployment, whose unit predates --host.
 WHOIS_HOST = "key.colefoster.ca"
-# ZDOTDIR picks the .zshenv every zsh runs; PYTHONUSERBASE picks a site dir whose .pth files run at startup;
-# GIT_CONFIG_* set arbitrary Git config (core.sshCommand, core.fsmonitor) and can carry credentials.
-STRIPPED_ENV = {"NODE_OPTIONS", "BASH_ENV", "PERL5OPT", "RUBYOPT", "ZDOTDIR", "PYTHONUSERBASE",
-                "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
-STRIPPED_PREFIXES = ("DYLD_", "LD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
-SHOWN_ENV = ("NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PERL5LIB", "RUBYLIB", "GIT_SSH", "GIT_SSH_COMMAND",
-             "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_CONFIG_GLOBAL")
-TEMP_DIRS = (tempfile.gettempdir(), "/tmp", "/var/tmp")
+# The command's environment is an allowlist: too many variables make some program run other code (HOME and
+# XDG_CONFIG_HOME pick startup and config files, SHELLOPTS+PS4, PERLLIB, LUA_INIT, GIT_CONFIG_*, ...).
+# These pass through unshown: they name a locale, terminal, or time zone, not code. PATH passes and is checked;
+# HOME, USER, and LOGNAME come from the account database. Anything else needs --pass-env, which shows it.
+BASE_ENV = ("LANG", "TERM", "TZ")
+BASE_PREFIXES = ("LC_",)
+# Windows programs fail without these; none of the variables above exist there in the same form.
+WINDOWS_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+# Loader variables run code before any program starts; keyrelay never passes them on, even when asked.
+LOADER_PREFIXES = ("DYLD_", "LD_")
 pending = {}
 lock = threading.Lock()
 
@@ -396,37 +397,74 @@ def parse_fields(args):
 
 
 def visible(text):
-    """Escape characters that a page could collapse or hide (newlines, tabs, terminal and bidi controls)."""
-    return "".join(c if c.isprintable() else "\\x%02x" % ord(c) if ord(c) < 256 else "\\u%04x" % ord(c) for c in text)
+    """Escape backslashes and characters a page could collapse or hide (newlines, tabs, terminal and bidi controls)."""
+    return "".join("\\\\" if c == "\\" else c if c.isprintable() else "\\x%02x" % ord(c) if ord(c) < 256
+                   else "\\u%04x" % ord(c) if ord(c) < 0x10000 else "\\U%08x" % ord(c) for c in text)
 
 
-def under(path, root):
-    path, root = os.path.realpath(path), os.path.realpath(root)
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+def account():
+    """Home directory and login name of the account running keyrelay, not of whoever set the environment."""
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.getuid())
+        return entry.pw_dir, entry.pw_name
+    except (ImportError, KeyError):
+        return os.path.expanduser("~"), os.environ.get("USERNAME", "")
 
 
-def prepare(command):
-    """Resolve what will actually run and describe it, with its context, for the approval page."""
+def writable(entry):
+    """Whether the running account could put a program in this PATH entry (or create it)."""
+    if not os.path.isabs(entry):
+        return True
+    while not os.path.exists(entry):
+        parent = os.path.dirname(entry)
+        if parent == entry:
+            return False
+        entry = parent
+    if os.name == "nt":
+        return os.access(entry, os.W_OK)
+    info = os.stat(entry)
+    if os.geteuid() == 0:
+        # Root can write anywhere; flag what another account owns or can write.
+        return info.st_uid != 0 or bool(info.st_mode & 0o022)
+    return os.access(entry, os.W_OK) or info.st_uid == os.geteuid()
+
+
+def prepare(command, pass_env=(), target=None):
+    """Resolve what will run and build its whole environment, and describe both for the approval page."""
+    for name in pass_env:
+        if not name or "=" in name or name not in os.environ:
+            raise RuntimeError("--pass-env %s: not set in this environment" % name)
+        if name.startswith(LOADER_PREFIXES) or name == target:
+            raise RuntimeError("--pass-env %s: not allowed" % name)
     executable = shutil.which(command[0])
     if not executable:
         raise RuntimeError("Command not found: " + command[0])
     executable, cwd = os.path.abspath(executable), os.getcwd()
-    # Variables that make a loader or interpreter run caller-chosen code are removed; ones that only redirect lookups are shown.
-    stripped = sorted(name for name in os.environ if name in STRIPPED_ENV or name.startswith(STRIPPED_PREFIXES))
-    env = {name: value for name, value in os.environ.items() if name not in stripped}
+    home, user = account()
+    env = {name: value for name, value in os.environ.items()
+           if name in BASE_ENV or name.startswith(BASE_PREFIXES) or (os.name == "nt" and name.upper() in WINDOWS_ENV)}
+    if "PATH" in os.environ:
+        env["PATH"] = os.environ["PATH"]
+    env.update(HOME=home, USER=user, LOGNAME=user)
+    env.update({name: os.environ[name] for name in pass_env})
     # Every word is shlex-quoted, so the first bare " # " always starts this context and nothing in it can hide the command.
     context = ["cwd " + shlex.quote(cwd)]
-    if stripped:
-        context.append("removed " + " ".join(shlex.quote(name) for name in stripped))
-    context += [shlex.quote(name + "=" + env[name]) for name in SHOWN_ENV if name in env]
-    risky = [entry for entry in env.get("PATH", "").split(os.pathsep) if "PATH" in env and (
-        not os.path.isabs(entry) or under(entry, cwd) or any(under(entry, temp) for temp in TEMP_DIRS))]
-    if risky:
-        context.append("PATH includes " + " ".join(shlex.quote(entry) for entry in risky))
-    description = visible(shlex.join([executable, *command[1:]]) + "  # " + "; ".join(context))
+    if os.path.realpath(executable) != executable:
+        context.append("runs " + shlex.quote(os.path.realpath(executable)))
+    context += [shlex.quote(name + "=" + env[name]) for name in ["HOME", *sorted(set(pass_env) - {"HOME"})]]
+    head = shlex.join([executable, *command[1:]]) + "  # " + "; ".join(context)
+    # Any PATH entry the account can write, not just the one before the command: the command's own helpers
+    # (npx's `env node`, git's ssh) are looked up there too.
+    risky = [entry for entry in env["PATH"].split(os.pathsep) if writable(entry)] if "PATH" in env else []
+    flagged = "; PATH writable " + " ".join(shlex.quote(entry) for entry in risky) if risky else ""
+    while risky and len(visible(head + flagged)) > 2000:
+        risky.pop()
+        flagged = "; PATH writable " + " ".join(shlex.quote(entry) for entry in risky) + " and more"
+    description = visible(head + flagged)
     if len(description) > 2000:
-        raise RuntimeError("Command, directory, and flagged environment exceed 2000 characters")
-    return executable, env, stripped, description
+        raise RuntimeError("Command, directory, and passed environment exceed 2000 characters")
+    return executable, env, description
 
 
 def request_secret(base, args, description, fields):
@@ -459,9 +497,7 @@ def run(args):
         base = args.url.rstrip("/")
         if not base.startswith("https://") and not (args.allow_http and base.startswith("http://127.0.0.1:")):
             raise RuntimeError("Broker URL must use HTTPS")
-    executable, env, stripped, description = prepare(command)
-    if stripped:
-        print("Removed from the command's environment: " + ", ".join(stripped), file=sys.stderr, flush=True)
+    executable, env, description = prepare(command, args.pass_env, args.env)
     if not args.url:
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory())
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -497,6 +533,23 @@ def run(args):
     return 128 - result.returncode if result.returncode < 0 else result.returncode
 
 
+def reexec_isolated():
+    """Restart as `python -I -S` without loader variables before keyrelay touches a secret.
+
+    -I ignores PYTHON* variables and the user site directory, and -S skips site-packages, so the requester's
+    environment cannot add code to the process that later holds the secret. Code that such variables already ran
+    in this process is discarded by the exec. The npm launcher starts Python this way to begin with.
+    """
+    if os.name == "nt" or not sys.executable:
+        return
+    if sys.flags.isolated and sys.flags.no_site and not any(name.startswith(LOADER_PREFIXES) for name in os.environ):
+        return
+    env = {name: value for name, value in os.environ.items() if not name.startswith(LOADER_PREFIXES)}
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, "-I", "-S", os.path.abspath(__file__), *sys.argv[1:]], env)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -516,9 +569,14 @@ def main():
     runner.add_argument("--field", action="append", default=[], metavar="NAME=Label", help="Add a labeled credential field; delivers a JSON object through --env or --stdin")
     runner.add_argument("--note", default="", metavar="Instructions", help="Instructions above the form (plain text, maximum 2000 characters; never include secrets)")
     runner.add_argument("--field-help", action="append", default=[], metavar="NAME=Instructions", help="Help below a named --field (plain text, maximum 1000 characters; never include secrets)")
+    runner.add_argument("--pass-env", action="append", default=[], metavar="NAME",
+                        help="Also pass this variable to the command; it is shown on the approval page. The command "
+                             "otherwise gets only PATH, HOME, USER, LOGNAME, LANG, LC_*, TERM, and TZ")
     runner.add_argument("--allow-http", action="store_true", help=argparse.SUPPRESS)
     runner.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.action == "run":
+        reexec_isolated()
     try:
         if args.action == "serve":
             if args.port < 1 or args.port > 65535:
