@@ -56,7 +56,7 @@
   <h3>Who can open the form</h3>
   <ul>
     <li><strong>Local mode:</strong> the broker binds to <code>127.0.0.1</code> on a random port and answers only when the connection comes from <code>127.0.0.1</code> and the <code>Host</code> header is exactly <code>127.0.0.1:port</code>. That blocks DNS-rebinding pages that point another name at your machine.</li>
-    <li><strong>Tailscale mode:</strong> the <code>Host</code> header must match <code>--host</code> exactly, and the <code>Tailscale-User-Login</code> header set by Tailscale Serve must match <code>--email</code>.</li>
+    <li><strong>Tailscale mode:</strong> the <code>Host</code> header must match <code>--host</code> (letter case aside), and the <code>Tailscale-User-Login</code> header set by Tailscale Serve must match <code>--email</code>.</li>
     <li><strong>Both modes:</strong> a form post that carries an <code>Origin</code> from another site is refused.</li>
   </ul>
   <h3>Who can collect the key</h3>

@@ -59,7 +59,7 @@ broker behind [Tailscale Serve](https://tailscale.com/kb/1312/serve). It must be
 Tailnet.
 
 ```sh
-npx keyrelay serve --email you@example.com --host your-broker.your-tailnet.ts.net
+npx keyrelay serve --email you@example.com --auth serve --host your-broker.your-tailnet.ts.net
 tailscale serve --bg http://127.0.0.1:8765
 ```
 
@@ -69,17 +69,39 @@ Then pass the broker to the runner:
 npx keyrelay run --url https://your-broker.your-tailnet.ts.net --env DEMO_TOKEN -- printenv DEMO_TOKEN
 ```
 
-The broker accepts a request only when `Host` matches `--host` exactly and Tailscale Serve identifies the user as
-`--email`. Keep it bound to localhost so the identity header can only come from Tailscale Serve. **Don't use Tailscale
+The broker accepts a request only when `Host` matches `--host` (ignoring letter case) and Tailscale Serve identifies
+the user as `--email`. `--auth serve` trusts the `Tailscale-User-Login` header, so it is safe only behind Tailscale
+Serve, which replaces any copy a client sends; keep the broker bound to localhost. **Both modes trust every local
+process:** anything on the host can connect over loopback and send its own identity header (`Tailscale-User-Login`
+here, `X-Real-IP` in whois mode), so run the broker only on a machine with no untrusted users or processes. **Don't use Tailscale
 Funnel or a public reverse proxy.** The secret still goes to the command on the machine that runs `keyrelay run`.
 
-To run the broker as a Linux service, edit the email and host in [`keyrelay.service`](../keyrelay.service), then run:
+### Behind your own reverse proxy: `--auth whois`
+
+If a reverse proxy on the same machine terminates HTTPS on its Tailnet address, use whois mode instead:
+
+```sh
+keyrelay serve --email you@example.com --auth whois --host your-broker.example.com
+```
+
+The broker runs `tailscale whois` on the `X-Real-IP` address and accepts only `--email`. It never reads
+`Tailscale-User-Login` in this mode. The proxy must overwrite `X-Real-IP` with the connecting address, send a fixed
+`Host`, and listen only on the Tailnet. Without `--host`, whois mode expects `key.colefoster.ca`, the author's
+deployment. As in serve mode, any local process can connect over loopback and send its own `X-Real-IP`.
+
+### Run it as a service
+
+[`keyrelay.service`](../keyrelay.service) is a template with placeholder values. Fill in the email, auth mode, and
+host. **If a `keyrelay` unit already exists**, compare it with `systemctl cat keyrelay` and edit that unit instead;
+copying the template over it replaces a working command line with placeholders. For a first install:
 
 ```sh
 sudo install -D -m 644 keyrelay.py /opt/keyrelay/keyrelay.py
-sudo install -m 644 keyrelay.service /etc/systemd/system/keyrelay.service
+test -e /etc/systemd/system/keyrelay.service || sudo install -m 644 keyrelay.service /etc/systemd/system/keyrelay.service
 sudo systemctl daemon-reload && sudo systemctl enable --now keyrelay.service
 ```
+
+To update the broker later, replace only `keyrelay.py` and restart the service.
 
 ## Alternatives
 
