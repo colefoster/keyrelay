@@ -8,9 +8,11 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -30,6 +32,10 @@ MIN_REDACT = 4
 REQUEST_TIMEOUT = 10
 # Default Host for --auth whois: the author's reverse-proxy deployment, whose unit predates --host.
 WHOIS_HOST = "key.colefoster.ca"
+STRIPPED_ENV = {"NODE_OPTIONS", "BASH_ENV", "ENV", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT"}
+SHOWN_ENV = ("NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PERL5LIB", "RUBYLIB", "GIT_SSH", "GIT_SSH_COMMAND",
+             "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_PARAMETERS")
+TEMP_DIRS = (tempfile.gettempdir(), "/tmp", "/var/tmp")
 pending = {}
 lock = threading.Lock()
 
@@ -385,8 +391,34 @@ def parse_fields(args):
     return fields
 
 
-def request_secret(base, args, command, fields):
-    created = api(base + "/api/requests", "POST", {"command": shlex.join(command), "target": args.env or "standard input",
+def under(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def prepare(command):
+    """Resolve what will actually run and describe it as the shell line the approval page shows."""
+    executable = shutil.which(command[0])
+    if not executable:
+        raise RuntimeError("Command not found: " + command[0])
+    executable, cwd = os.path.abspath(executable), os.getcwd()
+    # Variables that make a loader or interpreter run caller-chosen code are removed; ones that only redirect lookups are shown.
+    stripped = sorted(name for name in os.environ if name in STRIPPED_ENV or name.startswith(("DYLD_", "LD_")))
+    env = {name: value for name, value in os.environ.items() if name not in stripped}
+    shown = [name for name in SHOWN_ENV if name in env]
+    if any(not os.path.isabs(entry) or under(entry, cwd) or any(under(entry, temp) for temp in TEMP_DIRS)
+           for entry in env.get("PATH", "").split(os.pathsep)):
+        shown.insert(0, "PATH")
+    prefix = ["env"] + ["-u " + name for name in stripped] + [shlex.quote(name + "=" + env[name]) for name in shown]
+    description = ("cd " + shlex.quote(cwd) + " && " + (" ".join(prefix) + " " if len(prefix) > 1 else "")
+                   + shlex.join([executable, *command[1:]]))
+    if len(description) > 2000:
+        raise RuntimeError("Command, directory, and flagged environment exceed 2000 characters")
+    return executable, env, description
+
+
+def request_secret(base, args, description, fields):
+    created = api(base + "/api/requests", "POST", {"command": description, "target": args.env or "standard input",
                                                    "fields": fields, "note": args.note})
     if (args.note or args.field_help) and not created.get("supports_notes"):
         raise RuntimeError("Broker does not support instructions; update the broker first")
@@ -415,24 +447,26 @@ def run(args):
         base = args.url.rstrip("/")
         if not base.startswith("https://") and not (args.allow_http and base.startswith("http://127.0.0.1:")):
             raise RuntimeError("Broker URL must use HTTPS")
-    else:
+    executable, env, description = prepare(command)
+    if not args.url:
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory())
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = "http://127.0.0.1:%d" % server.server_port
     try:
-        secret = request_secret(base, args, command, fields)
+        secret = request_secret(base, args, description, fields)
     finally:
         if server:
             server.shutdown()
             server.server_close()
             with lock:
                 pending.clear()
-    env = dict(os.environ, **{args.env: secret}) if args.env else None
+    if args.env:
+        env[args.env] = secret
     # Raising inside subprocess.run makes it kill and reap the command instead of orphaning it.
     previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
         # POSIX encodes the environment with fsencode; use the same bytes for stdin and for redaction.
-        result = subprocess.run(command, input=None if args.env else os.fsencode(secret) + b"\n",
+        result = subprocess.run(command, executable=executable, input=None if args.env else os.fsencode(secret) + b"\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)

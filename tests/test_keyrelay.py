@@ -2,8 +2,10 @@ import http.client
 import io
 import json
 import os
+import shlex
 import signal
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -160,8 +162,9 @@ class RunnerTest(unittest.TestCase):
         fields = len(run_args.field)
         responses = [{"id": "request", "token": "claim", "expires_in": 300, "field_count": fields}, {"status": "ready"}, {"secret": secret}]
         previous_sigterm = signal.getsignal(signal.SIGTERM)
-        with patch.object(keyrelay, "api", side_effect=responses), redirect_stdout(output), redirect_stderr(errors):
+        with patch.object(keyrelay, "api", side_effect=responses) as api, redirect_stdout(output), redirect_stderr(errors):
             code = keyrelay.run(run_args)
+        self.request_payload = api.call_args_list[0].args[2]
         self.assertIs(signal.getsignal(signal.SIGTERM), previous_sigterm)
         output.flush()
         errors.flush()
@@ -207,7 +210,7 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(errors, b"[REDACTED] eu\n")
 
     def test_runner_rejects_unsupported_notes_and_invalid_help(self):
-        run_args = args(field=["key=Key"], note="Use the app account", field_help=["key=Settings > Keys"])
+        run_args = args(command=[sys.executable], field=["key=Key"], note="Use the app account", field_help=["key=Settings > Keys"])
         with patch.object(keyrelay, "api", return_value={"field_count": 1}) as api:
             with self.assertRaisesRegex(RuntimeError, "update the broker"):
                 keyrelay.run(run_args)
@@ -219,6 +222,43 @@ class RunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Field help"):
                     keyrelay.run(args(field=["key=Key"], field_help=help_specs))
                 api.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable bits")
+    def test_request_shows_resolved_executable_and_cwd(self):
+        # A planted tool earlier on PATH must appear as its absolute path, not the bare name the agent typed.
+        with tempfile.TemporaryDirectory() as directory:
+            tool = os.path.join(directory, "gh")
+            with open(tool, "w") as handle:
+                handle.write("#!/bin/sh\necho planted\n")
+            os.chmod(tool, 0o755)
+            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+                code, output, _ = self.run_with_fake_broker(args(command=["--", "gh", "auth", "status"]))
+            self.assertEqual(code, 0)
+            self.assertEqual(output.splitlines()[-1], b"planted")
+            shown = self.request_payload["command"]
+            self.assertIn(shlex.quote(tool) + " auth status", shown)
+            self.assertIn("cd " + shlex.quote(os.getcwd()), shown)
+            # The temporary directory on PATH is flagged so the approver sees it.
+            self.assertIn("PATH=", shown)
+
+    def test_runner_rejects_missing_executable(self):
+        with patch.object(keyrelay, "api") as api:
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                keyrelay.run(args(command=["--", "keyrelay-no-such-tool-xyz"]))
+            api.assert_not_called()
+
+    def test_injection_variables_are_stripped_and_shown(self):
+        injected = {"NODE_OPTIONS": "--require /nonexistent/fake.js", "DYLD_INSERT_LIBRARIES": "/nonexistent/fake.dylib",
+                    "BASH_ENV": "/nonexistent/fake.sh", "PYTHONPATH": "/nonexistent/fake-lib"}
+        echo = "import os; print(sorted(k for k in ('NODE_OPTIONS','DYLD_INSERT_LIBRARIES','BASH_ENV','PYTHONPATH') if k in os.environ))"
+        with patch.dict(os.environ, injected):
+            code, output, errors = self.run_with_fake_broker(self.python(echo))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output.splitlines()[-1], b"['PYTHONPATH']")
+        shown = self.request_payload["command"]
+        for name in ("NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "BASH_ENV"):
+            self.assertIn("-u " + name, shown)
+        self.assertIn("PYTHONPATH=/nonexistent/fake-lib", shown)
 
     def test_runner_requires_https_broker(self):
         with patch.object(keyrelay, "api") as api:
