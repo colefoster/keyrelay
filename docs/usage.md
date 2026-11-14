@@ -37,7 +37,7 @@ Common cases that need `--pass-env`:
 `gh`, `npm`/`npx`, `node`, `git` over HTTPS, and scripts run by path need nothing extra.
 
 The command runs from the file the page named: a symlinked command runs the target shown after `runs`, resolved
-when the page was built.
+when the page was built. A script started through a symlink therefore sees the resolved path as `$0`.
 
 Keyrelay itself runs Python with `-I -S`, which ignores `PYTHON*` variables and the user site directory, keeps only
 the variables above in its own environment, and talks to the broker without any proxy. The npm launcher uses the

@@ -20,6 +20,12 @@ for (let i = 0; i < args.length && args[i] !== '--'; i++) {
 }
 const base = name => ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TERM', 'TZ'].includes(name) || name.startsWith('LC_');
 const never = name => /^(DYLD_|LD_|NODE_|DEVELOPER_DIR$|SDKROOT$|TOOLCHAINS$|xcrun_)/i.test(name);
+for (const name of named) {
+  if (never(name) && process.env[name] !== undefined) {
+    console.error(`Keyrelay's npm launcher never passes ${name}; --pass-env ${name} cannot be honored.`);
+    process.exit(1);
+  }
+}
 const env = process.platform === 'win32'
   ? Object.fromEntries(Object.entries(process.env).filter(([name]) => !never(name)))
   : Object.fromEntries(Object.entries(process.env).filter(([name]) => (base(name) || named.has(name)) && !never(name)));

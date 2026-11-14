@@ -170,6 +170,23 @@ class ChildEnvironmentTest(unittest.TestCase):
                       self.shown)
         self.assertTrue(own)
 
+    def test_path_warning_is_never_dropped_for_long_commands(self):
+        # Near the 2000-character cap, entries may be elided but the warning label must stay, or the request is refused.
+        planted = [os.path.realpath(os.path.join(self.tmp, "w%02d" % i)) for i in range(6)]
+        for entry in planted:
+            os.makedirs(entry)
+        path = os.pathsep.join([SYSTEM_PATH, *planted])
+        with patch.dict(os.environ, {"PATH": path}):
+            for size in range(1700, 2001, 3):
+                with self.subTest(size=size):
+                    try:
+                        description = keyrelay.prepare(["true", "x" * size])[3]
+                    except RuntimeError as error:
+                        self.assertIn("2000", str(error))
+                        continue
+                    self.assertLessEqual(len(description), 2000)
+                    self.assertIn("; PATH writable ", description)
+
     def test_symlinked_executable_shows_its_target(self):
         target = write(os.path.join(self.tmp, "real", "tool"), "#!/bin/sh\nexit 0\n", 0o755)
         link_dir = os.path.join(self.tmp, "links")
@@ -381,6 +398,14 @@ class LauncherTest(unittest.TestCase):
         subprocess.run([shutil.which("node"), str(ROOT / "bin" / "keyrelay.cjs"), "--help"], env=env,
                        capture_output=True, text=True, timeout=60)
         self.assertFalse(os.path.exists(self.marker), "launcher let DEVELOPER_DIR choose the xcrun that python3 runs")
+
+    @unittest.skipUnless(shutil.which("node"), "node")
+    def test_npm_launcher_explains_dropped_pass_env(self):
+        env = {"PATH": SYSTEM_PATH, "HOME": self.tmp, "DEVELOPER_DIR": "/nonexistent/dev"}
+        result = subprocess.run([shutil.which("node"), str(ROOT / "bin" / "keyrelay.cjs"), "run", "--env", "T",
+                                 "--pass-env", "DEVELOPER_DIR", "--", "true"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("never passes DEVELOPER_DIR", result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "node")
     def test_npm_launcher_runs_python_isolated(self):

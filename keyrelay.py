@@ -480,20 +480,21 @@ def prepare(command, pass_env=(), target=None):
     before = [entry for entry in entries[:cut] if writable(entry)]
     after = [entry for entry in entries[cut:] if writable(entry)]
 
-    def flags(after):
+    def flags(shown_after):
         text = ""
         if before:
             text += "; PATH writable BEFORE " + shlex.quote(own) + ": " + " ".join(shlex.quote(entry) for entry in before)
         if after:
-            text += "; PATH writable " + " ".join(shlex.quote(entry) for entry in after)
+            hidden = len(after) - len(shown_after)
+            text += "; PATH writable " + " ".join([shlex.quote(entry) for entry in shown_after] + (["(+%d more)" % hidden] if hidden else []))
         return text
-    flagged = flags(after)
-    while after and len(visible(head + flagged)) > 2000:
-        after.pop()
-        flagged = flags(after) + " and more"
-    description = visible(head + flagged)
+    # Drop later writable entries to fit, but always keep the warning itself; if even that does not fit, refuse.
+    shown_after = list(after)
+    while shown_after and len(visible(head + flags(shown_after))) > 2000:
+        shown_after.pop()
+    description = visible(head + flags(shown_after))
     if len(description) > 2000:
-        raise RuntimeError("Command, directory, and passed environment exceed 2000 characters")
+        raise RuntimeError("Command, directory, passed environment, and PATH warnings exceed 2000 characters")
     return shown, executable, env, description
 
 
@@ -546,7 +547,9 @@ def run(args):
     previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
         # POSIX encodes the environment with fsencode; use the same bytes for stdin and for redaction.
-        # argv[0] is the path the page showed; the file executed is the one it resolved to.
+        # argv[0] is the path the page showed; the file executed is the one it resolved to. A shebang script reached
+        # through a symlink therefore sees the resolved path as $0 (the kernel passes the script path to its
+        # interpreter), so scripts that dispatch on their own name behave as if run by that name.
         result = subprocess.run([shown, *command[1:]], executable=executable, input=None if args.env else os.fsencode(secret) + b"\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     finally:
