@@ -1,3 +1,6 @@
+# Template. Replace the email and host before installing, and never copy it over a unit that is
+# already running a broker: compare with `systemctl cat keyrelay` first. Behind a reverse proxy on
+# this host (nginx passing X-Real-IP), use `--auth whois` instead; see docs/usage.md.
 [Unit]
 Description=Keyrelay one-time credential broker
 After=network-online.target
@@ -7,7 +10,7 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 WorkingDirectory=/opt/keyrelay
-ExecStart=/usr/bin/python3 /opt/keyrelay/keyrelay.py serve --email you@example.com --host your-broker.your-tailnet.ts.net --port 8765
+ExecStart=/usr/bin/python3 /opt/keyrelay/keyrelay.py serve --email you@example.com --auth serve --host your-broker.your-tailnet.ts.net --port 8765
 Restart=on-failure
 NoNewPrivileges=yes
 ProtectSystem=strict

@@ -3,6 +3,7 @@
 
 import argparse
 import html
+import ipaddress
 import json
 import os
 import secrets
@@ -25,6 +26,10 @@ TTL = 300
 POLL_SECONDS = 2
 # Shorter field values would redact ordinary text such as "1" or "yes" throughout the output.
 MIN_REDACT = 4
+# Socket timeout per request so a stalled client cannot hold a handler thread forever.
+REQUEST_TIMEOUT = 10
+# The Host that the ash nginx site forwards; the default for --auth whois so the deployed unit keeps working.
+WHOIS_HOST = "key.colefoster.ca"
 pending = {}
 lock = threading.Lock()
 
@@ -198,10 +203,33 @@ def valid_field(field):
             and isinstance(field.get("help", ""), str) and len(field.get("help", "")) <= 1000)
 
 
-def handler_factory(allowed_email=None, host=None):
-    """Local mode when allowed_email is None; otherwise Tailscale Serve mode for that login at that exact host."""
+def tailnet_login(ip):
+    """Tailscale login that owns a Tailnet address, from the local tailscaled; None on any doubt."""
+    try:
+        if ipaddress.ip_address(ip) not in ipaddress.ip_network("100.64.0.0/10"):
+            return None
+        result = subprocess.run(["tailscale", "whois", "--json", ip], capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            return None
+        login = json.loads(result.stdout).get("UserProfile", {}).get("LoginName")
+        return login if isinstance(login, str) else None
+    except (ValueError, AttributeError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def handler_factory(allowed_email=None, host=None, auth="serve"):
+    """Local mode when allowed_email is None; otherwise only that login at that exact host.
+
+    auth="serve": identity from the Tailscale-User-Login header, which only Tailscale Serve may set.
+    auth="whois": identity from `tailscale whois` of X-Real-IP, set by a reverse proxy on this host;
+    identity headers from the client are never read.
+    """
+    if allowed_email is not None and (auth not in ("serve", "whois") or not host):
+        raise ValueError("serve and whois modes need an auth mode and a host")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT
+
         def log_message(self, format, *args):
             # Never log request URLs or headers; they may contain sensitive metadata.
             pass
@@ -214,6 +242,9 @@ def handler_factory(allowed_email=None, host=None):
                 pass
 
         def login(self):
+            if auth == "whois":
+                # The broker listens on localhost, so X-Real-IP comes from the local proxy, which overwrites it.
+                return tailnet_login(self.headers.get("X-Real-IP", ""))
             # Trustworthy only behind Tailscale Serve, which sets this header and replaces client-supplied copies.
             return self.headers.get("Tailscale-User-Login")
 
@@ -222,7 +253,9 @@ def handler_factory(allowed_email=None, host=None):
                 # Exact authority prevents DNS rebinding; do not trust proxy headers.
                 expected = "127.0.0.1:%d" % self.server.server_port
                 return self.client_address[0] == "127.0.0.1" and self.headers.get("Host") == expected
-            return self.headers.get("Host") == host and (self.login() or "").lower() == allowed_email.lower()
+            # Host first, so a wrong Host never costs a whois call.
+            return ((self.headers.get("Host") or "").lower() == host.lower()
+                    and (self.login() or "").lower() == allowed_email.lower())
 
         def read_json(self):
             try:
@@ -232,6 +265,10 @@ def handler_factory(allowed_email=None, host=None):
                 return json.loads(self.rfile.read(size))
             except ValueError:
                 return None
+            except OSError:
+                # Timed out or dropped mid-body.
+                self.close_connection = True
+                return None
 
         def route(self):
             if not self.authorized():
@@ -240,52 +277,53 @@ def handler_factory(allowed_email=None, host=None):
             if self.command == "POST" and origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
                 return reply(self, 403, {"error": "Invalid origin"})
             path = urllib.parse.urlsplit(self.path).path
+            if self.command == "GET" and path == "/":
+                return reply(self, 200, home_page(), "text/html; charset=utf-8")
+            if self.command == "GET" and path == "/health":
+                return reply(self, 200, {"ok": True})
             parts = path.strip("/").split("/")
+            # Read the body and send the reply outside the lock, so a slow client cannot stall other requests.
+            body = self.read_json() if self.command == "POST" else None
+            result = (404, {"error": "Not found"})
             with lock:
                 now = time.monotonic()
                 for request_id in [key for key, item in pending.items() if item["expires"] < now]:
                     del pending[request_id]
-                if self.command == "GET" and path == "/":
-                    return reply(self, 200, home_page(), "text/html; charset=utf-8")
-                if self.command == "GET" and path == "/health":
-                    return reply(self, 200, {"ok": True})
                 if self.command == "POST" and path == "/api/requests":
-                    return self.create()
-                if len(parts) in (2, 3) and parts[0] == "r":
-                    return self.browser(parts)
-                if len(parts) == 3 and parts[:2] == ["api", "requests"]:
-                    return self.claim(parts[2])
-            return reply(self, 404, {"error": "Not found"})
+                    result = self.create(body)
+                elif len(parts) in (2, 3) and parts[0] == "r":
+                    result = self.browser(parts, body)
+                elif len(parts) == 3 and parts[:2] == ["api", "requests"]:
+                    result = self.claim(parts[2])
+            return reply(self, *result)
 
-        def create(self):
-            body = self.read_json()
+        def create(self, body):
             if (not isinstance(body, dict) or not isinstance(body.get("command"), str) or not isinstance(body.get("target"), str)
                     or not 0 < len(body["command"]) <= 2000 or not 0 < len(body["target"]) <= 100):
-                return reply(self, 400, {"error": "Invalid request"})
+                return 400, {"error": "Invalid request"}
             fields, note = body.get("fields", []), body.get("note", "")
             if not isinstance(note, str) or len(note) > 2000:
-                return reply(self, 400, {"error": "Invalid note (maximum 2000 characters)"})
+                return 400, {"error": "Invalid note (maximum 2000 characters)"}
             if (not isinstance(fields, list) or len(fields) > 16 or not all(valid_field(f) for f in fields)
                     or len({f["name"] for f in fields}) != len(fields)):
-                return reply(self, 400, {"error": "Invalid fields"})
+                return 400, {"error": "Invalid fields"}
             if len(pending) >= MAX_PENDING:
-                return reply(self, 429, {"error": "Too many pending requests"})
+                return 429, {"error": "Too many pending requests"}
             request_id, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
             pending[request_id] = {"token": token, "secret": None, "status": "waiting", "expires": time.monotonic() + TTL,
                                    "command": body["command"], "target": body["target"], "fields": fields, "note": note}
-            return reply(self, 201, {"id": request_id, "token": token, "expires_in": TTL, "field_count": len(fields), "supports_notes": True})
+            return 201, {"id": request_id, "token": token, "expires_in": TTL, "field_count": len(fields), "supports_notes": True}
 
-        def browser(self, parts):
+        def browser(self, parts, body):
             item = pending.get(parts[1])
             if not item:
-                return reply(self, 404, {"error": "Request expired or missing"})
+                return 404, {"error": "Request expired or missing"}
             if self.command == "GET" and len(parts) == 2:
-                return reply(self, 200, page(item, parts[1]), "text/html; charset=utf-8")
+                return 200, page(item, parts[1]), "text/html; charset=utf-8"
             if self.command != "POST" or parts[2:] != ["submit"]:
-                return reply(self, 404, {"error": "Not found"})
-            body = self.read_json()
+                return 404, {"error": "Not found"}
             if item["status"] != "waiting" or not isinstance(body, dict) or not isinstance(body.get("secret"), str) or not 0 < len(body["secret"]) <= MAX_SECRET:
-                return reply(self, 400, {"error": "Invalid or already used request"})
+                return 400, {"error": "Invalid or already used request"}
             if item["fields"]:
                 try:
                     values = json.loads(body["secret"])
@@ -293,20 +331,22 @@ def handler_factory(allowed_email=None, host=None):
                             or any(not isinstance(v, str) or not v or "\x00" in v for v in values.values())):
                         raise ValueError()
                 except (ValueError, TypeError):
-                    return reply(self, 400, {"error": "All credential fields are required"})
+                    return 400, {"error": "All credential fields are required"}
             item["secret"], item["status"] = body["secret"], "ready"
-            return reply(self, 200, {"ok": True})
+            return 200, {"ok": True}
 
         def claim(self, request_id):
             item = pending.get(request_id)
-            if not item or not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + item["token"]):
-                return reply(self, 404, {"error": "Request expired or missing"})
+            # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+            supplied = self.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
+            if not item or not secrets.compare_digest(supplied, ("Bearer " + item["token"]).encode()):
+                return 404, {"error": "Request expired or missing"}
             if self.command == "GET":
-                return reply(self, 200, {"status": item["status"]})
+                return 200, {"status": item["status"]}
             if item["status"] != "ready":
-                return reply(self, 409, {"error": "Secret not ready"})
+                return 409, {"error": "Secret not ready"}
             del pending[request_id]
-            return reply(self, 200, {"secret": item["secret"]})
+            return 200, {"secret": item["secret"]}
 
         do_GET = route
         do_POST = route
@@ -407,9 +447,13 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    serve = sub.add_parser("serve", help="Start a broker on localhost for Tailscale Serve")
+    serve = sub.add_parser("serve", help="Start a broker on localhost behind Tailscale Serve or a local reverse proxy")
     serve.add_argument("--email", required=True, help="Only this Tailscale user may use the broker")
-    serve.add_argument("--host", required=True, help="Exact Host header to accept, such as broker.your-tailnet.ts.net")
+    serve.add_argument("--auth", required=True, choices=("serve", "whois"),
+                       help="Identity source: serve trusts the Tailscale-User-Login header from Tailscale Serve; "
+                            "whois runs `tailscale whois` on X-Real-IP from a reverse proxy on this host")
+    serve.add_argument("--host", help="Exact Host header to accept, such as broker.your-tailnet.ts.net; "
+                                      "required with --auth serve, defaults to %s with --auth whois" % WHOIS_HOST)
     serve.add_argument("--port", type=int, default=8765)
     runner = sub.add_parser("run", help="Request a secret and run a command")
     runner.add_argument("--url", help="Optional private broker HTTPS URL; omit for a temporary local broker")
@@ -426,7 +470,13 @@ def main():
         if args.action == "serve":
             if args.port < 1 or args.port > 65535:
                 raise RuntimeError("Invalid port")
-            server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(args.email, args.host))
+            if not args.email.strip():
+                raise RuntimeError("--email must not be empty")
+            if args.auth == "whois" and args.host is None:
+                args.host = WHOIS_HOST
+            if not (args.host or "").strip():
+                raise RuntimeError("--host is required with --auth serve")
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(args.email.strip(), args.host.strip(), args.auth))
             print("Listening on 127.0.0.1:%d for %s" % (args.port, args.host), flush=True)
             server.serve_forever()
             return 0
