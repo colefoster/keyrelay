@@ -164,6 +164,13 @@ class LiveCommandTest(unittest.TestCase):
     def test_host_is_case_insensitive(self):
         self.assertEqual(self.get("/health", host=HOST.upper())[0], 200)
 
+    def test_origin_host_compare_ignores_case(self):
+        status, body = self.get("/api/requests", "POST", {"command": "x", "target": "T"})
+        submit = "/r/%s/submit" % json.loads(body)["id"]
+        self.assertEqual(self.get(submit, "POST", {"secret": FAKE_SECRET}, extra={"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.get(submit, "POST", {"secret": FAKE_SECRET}, host=HOST.upper(),
+                                  extra={"Origin": "https://" + HOST})[0], 200)
+
     def test_non_ascii_authorization_is_refused_not_crashed(self):
         status, body = self.get("/api/requests", "POST", {"command": "x", "target": "T"})
         rid = json.loads(body)["id"]

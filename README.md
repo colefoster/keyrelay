@@ -57,6 +57,12 @@ of the secret in the output is redacted.
 
 Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md](SECURITY.md).
 
+## Upgrading
+
+- **`serve` now requires `--auth serve` or `--auth whois`.** Behind Tailscale Serve, add `--auth serve` to an
+  existing `keyrelay serve --email ... --host ...` command or unit. Behind your own reverse proxy, use
+  `--auth whois`; see [usage](docs/usage.md).
+
 ## Development
 
 ```sh

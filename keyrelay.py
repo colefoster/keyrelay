@@ -28,7 +28,7 @@ POLL_SECONDS = 2
 MIN_REDACT = 4
 # Socket timeout per request so a stalled client cannot hold a handler thread forever.
 REQUEST_TIMEOUT = 10
-# The Host that the ash nginx site forwards; the default for --auth whois so the deployed unit keeps working.
+# Default Host for --auth whois: the author's reverse-proxy deployment, whose unit predates --host.
 WHOIS_HOST = "key.colefoster.ca"
 pending = {}
 lock = threading.Lock()
@@ -274,7 +274,7 @@ def handler_factory(allowed_email=None, host=None, auth="serve"):
             if not self.authorized():
                 return reply(self, 403, {"error": "Local access denied" if allowed_email is None else "Tailscale user is not allowed"})
             origin = self.headers.get("Origin")
-            if self.command == "POST" and origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
+            if self.command == "POST" and origin and urllib.parse.urlsplit(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
                 return reply(self, 403, {"error": "Invalid origin"})
             path = urllib.parse.urlsplit(self.path).path
             if self.command == "GET" and path == "/":

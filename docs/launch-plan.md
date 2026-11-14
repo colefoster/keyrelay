@@ -33,7 +33,8 @@ Drafted 2026-11-02. Follows the "distribution without shilling" order in
   directory entry and the post's FAQ no longer mention it.
 - Not done: Search Console sitemap submission.
 - Found: the ash broker runs an October 14 build (`--auth whois` behind nginx) without the October 17
-  exact-Host check. `main` no longer has whois mode, so updating it means reworking that deployment.
+  exact-Host check. Whois mode was dropped on October 17 and restored 2026-11-14
+  (`harvest/2026-11-14-broker-whois`), so the deployed unit runs unchanged once that lands.
 
 ## Phase 1: listings
 

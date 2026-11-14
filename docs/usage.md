@@ -85,7 +85,8 @@ keyrelay serve --email you@example.com --auth whois --host your-broker.example.c
 The broker runs `tailscale whois` on the `X-Real-IP` address and accepts only `--email`. It never reads
 `Tailscale-User-Login` in this mode. The proxy must overwrite `X-Real-IP` with the connecting address, send a fixed
 `Host`, and listen only on the Tailnet. Without `--host`, whois mode expects `key.colefoster.ca`, the author's
-deployment.
+deployment. **Whois mode trusts every local process:** anything on the host can connect to the broker over loopback
+and send its own `X-Real-IP`, so run it only on a machine where no untrusted user or process runs.
 
 ### Run it as a service
 
