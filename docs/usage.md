@@ -8,6 +8,57 @@ Reference for everything beyond the [README](../README.md) quickstart.
 a newline, to the command's standard input. Use `--stdin` for tools that read the secret from input, such as
 `gh auth login --with-token`.
 
+## The command's environment
+
+The command doesn't inherit the caller's environment. It gets only:
+
+- `PATH`, as set by the caller, with symlinked entries resolved when the page is built, or `/bin:/usr/bin` if
+  unset. The approval page names every PATH directory your account can write, because a program placed there
+  could run instead of the command or one of its helpers (such as the `node` that `npx` starts). Directories
+  searched before the command's own come first.
+- `HOME`, `USER`, and `LOGNAME` for the account running Keyrelay, from the system's account database. The page shows
+  `HOME`.
+- `LANG`, `LC_*`, `TERM`, and `TZ`.
+- The secret, for `--env NAME`.
+
+Everything else is dropped, because too many variables make programs run other code: `HOME` and
+`XDG_CONFIG_HOME` choose startup and config files, `SHELLOPTS` with `PS4` runs commands in bash, and `PERLLIB`,
+`LUA_INIT`, `NODE_OPTIONS`, and `GIT_CONFIG_*` load code or settings. To pass a variable anyway, add
+`--pass-env NAME` (repeatable). The page shows `NAME=value`, so don't pass variables that hold secrets.
+`DYLD_*` and `LD_*` are never passed.
+
+Common cases that need `--pass-env`:
+
+- `SSH_AUTH_SOCK` for `git` over SSH, or other SSH, with keys in an agent.
+- `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` behind a proxy.
+- `TMPDIR` for tools that must use the per-user temporary directory instead of `/tmp`.
+- Tool settings such as `GH_HOST`, `NPM_CONFIG_REGISTRY`, `AWS_PROFILE`, or `KUBECONFIG`.
+
+`gh`, `npm`/`npx`, `node`, `git` over HTTPS, and scripts run by path need nothing extra.
+
+The command runs from the file the page named: a symlinked command runs the target shown after `runs`, resolved
+when the page was built. A script started through a symlink therefore sees the resolved path as `$0`.
+
+Keyrelay itself runs Python with `-I -S`, which ignores `PYTHON*` variables and the user site directory, keeps only
+the variables above in its own environment, and talks to the broker without any proxy. The npm launcher uses the
+first Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`, not the one on
+`PATH`, and never passes `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `NODE_*`, `DYLD_*`, or `LD_*` to it, even with
+`--pass-env`. Run directly as `python3 keyrelay.py`, Keyrelay restarts itself that way before it requests the secret,
+but it can't undo code that the starting interpreter already ran.
+
+### The approval page is not a sandbox
+
+The page tells you which program receives the secret and with what environment. It doesn't tell you what that
+program does with it. Before you send a secret, consider:
+
+- **Files in the working directory.** Many tools read configuration from it. A `.git/config` can point `git` at
+  another remote or credential helper, and an `.npmrc` can send an npm token to another registry. The page shows the
+  directory, not its files.
+- **Commands that run input.** A bare interpreter or shell (`python3`, `node`, `sh` with no script) given the secret
+  with `--stdin`, or reading other input, can run anything.
+- **The program itself.** Keyrelay checks where it is, not what it is. A writable PATH directory or command file
+  can be changed after you approve.
+
 ## Several credentials: `--field NAME=Label`
 
 ```sh

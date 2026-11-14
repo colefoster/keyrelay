@@ -22,12 +22,16 @@ Open the printed link, enter anything, and select **Send once**. `printenv` prin
 
 `keyrelay run --env NAME` asks you for the secret, then `-- your command` runs with it as `$NAME`.
 Use `--stdin` instead for tools that read the secret from standard input.
+The command runs with a minimal environment: `PATH`, your account's `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
+`TERM`, `TZ`, and the secret. The approval page shows its resolved path, working directory, `HOME`, every PATH
+directory your account can write, and any variable added with `--pass-env NAME`
+([details](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md#the-commands-environment)).
 
 ## Use with a coding agent
 
 Add this to your agent instructions:
 
-> When a command needs a credential, run it with `npx keyrelay run --env VARIABLE -- COMMAND` (or `--stdin` if the tool reads it from standard input) and show me the printed link. Leave the runner waiting while I enter the credential. For several credentials, repeat `--field NAME=Label`; the command receives them as one JSON object. Never ask me to paste credentials into the conversation.
+> When a command needs a credential, run it with `npx keyrelay run --env VARIABLE -- COMMAND` (or `--stdin` if the tool reads it from standard input) and show me the printed link. Leave the runner waiting while I enter the credential. For several credentials, repeat `--field NAME=Label`; the command receives them as one JSON object. The command gets a minimal environment; if it needs another variable, such as `SSH_AUTH_SOCK` or `HTTPS_PROXY`, add `--pass-env NAME`, which shows its value on the approval page. Never ask me to paste credentials into the conversation.
 
 ## How it works
 
@@ -36,7 +40,7 @@ Add this to your agent instructions:
 3. Keyrelay hands the key to that command once and returns its exit status and output, with the key replaced by
    `[REDACTED]`.
 
-One standard-library Python file (under 450 lines, no dependencies) plus a small npm launcher. Runs locally, no
+One standard-library Python file (about 600 lines, no dependencies) plus a small npm launcher. Runs locally, no
 account. Multiple fields, sign-in flows, and a Tailscale broker for entering keys from your phone are in
 [Usage](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md).
 

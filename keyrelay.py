@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,16 @@ MIN_REDACT = 4
 REQUEST_TIMEOUT = 10
 # Default Host for --auth whois: the author's reverse-proxy deployment, whose unit predates --host.
 WHOIS_HOST = "key.colefoster.ca"
+# The command's environment is an allowlist: too many variables make some program run other code (HOME and
+# XDG_CONFIG_HOME pick startup and config files, SHELLOPTS+PS4, PERLLIB, LUA_INIT, GIT_CONFIG_*, ...).
+# These pass through unshown: they name a locale, terminal, or time zone, not code. PATH passes and is checked;
+# HOME, USER, and LOGNAME come from the account database. Anything else needs --pass-env, which shows it.
+BASE_ENV = ("LANG", "TERM", "TZ")
+BASE_PREFIXES = ("LC_",)
+# Windows programs fail without these; none of the variables above exist there in the same form.
+WINDOWS_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+# Loader variables run code before any program starts; keyrelay never passes them on, even when asked.
+LOADER_PREFIXES = ("DYLD_", "LD_")
 pending = {}
 lock = threading.Lock()
 
@@ -47,6 +58,11 @@ def reply(handler, status, data, content_type="application/json; charset=utf-8")
     handler.wfile.write(body)
 
 
+# The broker is on loopback or the Tailnet: never send a request, or the secret in its reply, through a proxy
+# that the caller's environment names.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def api(url, method="GET", data=None, token=None):
     headers = {"Accept": "application/json"}
     if data is not None:
@@ -56,7 +72,7 @@ def api(url, method="GET", data=None, token=None):
     payload = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=payload, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with DIRECT.open(req, timeout=15) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         try:
@@ -74,7 +90,7 @@ HEAD = """<!doctype html><html lang="en"><meta charset="utf-8">
   main{box-sizing:border-box;width:min(34rem,100%%);padding:2rem}
   .eyebrow{color:#67e8f9;font-size:.85rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
   h1{font-size:2rem;margin:.4rem 0 1.5rem}dl{background:#1e293b;border-radius:12px;padding:1rem 1.2rem;overflow-wrap:anywhere}
-  dt{color:#94a3b8;font-size:.85rem;margin-top:.8rem}dt:first-child{margin-top:0}dd{margin:.2rem 0 0;font-family:ui-monospace,monospace}
+  dt{color:#94a3b8;font-size:.85rem;margin-top:.8rem}dt:first-child{margin-top:0}dd{margin:.2rem 0 0;font-family:ui-monospace,monospace;white-space:pre-wrap}
   label{display:block;margin:1.4rem 0 .5rem}input,button{box-sizing:border-box;width:100%%;padding:.85rem;border-radius:8px;font:inherit}
   input{background:#fff;border:0;color:#111827}button{background:#67e8f9;border:0;color:#082f49;font-weight:700;margin-top:.8rem;cursor:pointer}
   button:disabled{opacity:.5;cursor:wait}p{color:#cbd5e1;line-height:1.5}#message{color:#67e8f9}#message.error{color:#fca5a5}
@@ -385,8 +401,105 @@ def parse_fields(args):
     return fields
 
 
-def request_secret(base, args, command, fields):
-    created = api(base + "/api/requests", "POST", {"command": shlex.join(command), "target": args.env or "standard input",
+def visible(text):
+    """Escape backslashes and characters a page could collapse or hide (newlines, tabs, terminal and bidi controls)."""
+    return "".join("\\\\" if c == "\\" else c if c.isprintable() else "\\x%02x" % ord(c) if ord(c) < 256
+                   else "\\u%04x" % ord(c) if ord(c) < 0x10000 else "\\U%08x" % ord(c) for c in text)
+
+
+def account():
+    """Home directory and login name of the account running keyrelay, not of whoever set the environment."""
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.getuid())
+        return entry.pw_dir, entry.pw_name
+    except (ImportError, KeyError):
+        return os.path.expanduser("~"), os.environ.get("USERNAME", "")
+
+
+def writable(entry):
+    """Whether the running account could put a program in this PATH entry (or create it)."""
+    if not os.path.isabs(entry):
+        return True
+    while not os.path.exists(entry):
+        parent = os.path.dirname(entry)
+        if parent == entry:
+            return False
+        entry = parent
+    if os.name == "nt":
+        return os.access(entry, os.W_OK)
+    info = os.stat(entry)
+    if os.geteuid() == 0:
+        # Root can write anywhere; flag what another account owns or can write.
+        return info.st_uid != 0 or bool(info.st_mode & 0o022)
+    return os.access(entry, os.W_OK) or info.st_uid == os.geteuid()
+
+
+def base_env(name, pass_env=()):
+    """Whether a variable is one the command (and keyrelay's own process) may see."""
+    if name.startswith(LOADER_PREFIXES):
+        return False
+    return (name in BASE_ENV or name.startswith(BASE_PREFIXES) or name in ("PATH", "HOME", "USER", "LOGNAME")
+            or name in pass_env or (os.name == "nt" and name.upper() in WINDOWS_ENV))
+
+
+def prepare(command, pass_env=(), target=None):
+    """Resolve what will run and build its whole environment, and describe both for the approval page.
+
+    Symlinks are resolved here, once: the command runs from the resolved file and with resolved PATH entries, so
+    retargeting a link while the page is open changes nothing.
+    """
+    for name in pass_env:
+        if not name or "=" in name or name not in os.environ:
+            raise RuntimeError("--pass-env %s: not set in this environment" % name)
+        if name.startswith(LOADER_PREFIXES) or name == target:
+            raise RuntimeError("--pass-env %s: not allowed" % name)
+    # Unset PATH means each program's own default, which for macOS sh and bash ends in "." (the working directory).
+    search = os.environ.get("PATH", os.defpath)
+    path = os.pathsep.join(os.path.realpath(entry) if os.path.isabs(entry) else entry for entry in search.split(os.pathsep))
+    found = shutil.which(command[0], path=path)
+    if not found:
+        raise RuntimeError("Command not found: " + command[0])
+    shown, cwd = os.path.abspath(found), os.getcwd()
+    executable = os.path.realpath(found)
+    home, user = account()
+    env = {name: value for name, value in os.environ.items() if base_env(name) and name not in ("PATH", "HOME", "USER", "LOGNAME")}
+    env.update(PATH=path, HOME=home, USER=user, LOGNAME=user)
+    env.update({name: os.environ[name] for name in pass_env})
+    # Every word is shlex-quoted, so the first bare " # " always starts this context and nothing in it can hide the command.
+    context = ["cwd " + shlex.quote(cwd)]
+    if executable != shown:
+        context.append("runs " + shlex.quote(executable))
+    context += [shlex.quote(name + "=" + env[name]) for name in ["HOME", *sorted(set(pass_env) - {"HOME"})]]
+    head = shlex.join([shown, *command[1:]]) + "  # " + "; ".join(context)
+    # Every PATH entry the account can write, since the command's helpers (npx's `env node`, git's ssh) are looked
+    # up there too; entries searched before the command's own directory come first, as the likelier substitution.
+    entries = path.split(os.pathsep)
+    own = os.path.dirname(found) if os.sep not in command[0] else None
+    cut = next((i for i, entry in enumerate(entries) if own and os.path.isabs(entry) and os.path.realpath(entry) == os.path.realpath(own)), 0)
+    before = [entry for entry in entries[:cut] if writable(entry)]
+    after = [entry for entry in entries[cut:] if writable(entry)]
+
+    def flags(shown_after):
+        text = ""
+        if before:
+            text += "; PATH writable BEFORE " + shlex.quote(own) + ": " + " ".join(shlex.quote(entry) for entry in before)
+        if after:
+            hidden = len(after) - len(shown_after)
+            text += "; PATH writable " + " ".join([shlex.quote(entry) for entry in shown_after] + (["(+%d more)" % hidden] if hidden else []))
+        return text
+    # Drop later writable entries to fit, but always keep the warning itself; if even that does not fit, refuse.
+    shown_after = list(after)
+    while shown_after and len(visible(head + flags(shown_after))) > 2000:
+        shown_after.pop()
+    description = visible(head + flags(shown_after))
+    if len(description) > 2000:
+        raise RuntimeError("Command, directory, passed environment, and PATH warnings exceed 2000 characters")
+    return shown, executable, env, description
+
+
+def request_secret(base, args, description, fields):
+    created = api(base + "/api/requests", "POST", {"command": description, "target": args.env or "standard input",
                                                    "fields": fields, "note": args.note})
     if (args.note or args.field_help) and not created.get("supports_notes"):
         raise RuntimeError("Broker does not support instructions; update the broker first")
@@ -415,24 +528,29 @@ def run(args):
         base = args.url.rstrip("/")
         if not base.startswith("https://") and not (args.allow_http and base.startswith("http://127.0.0.1:")):
             raise RuntimeError("Broker URL must use HTTPS")
-    else:
+    shown, executable, env, description = prepare(command, args.pass_env, args.env)
+    if not args.url:
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory())
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = "http://127.0.0.1:%d" % server.server_port
     try:
-        secret = request_secret(base, args, command, fields)
+        secret = request_secret(base, args, description, fields)
     finally:
         if server:
             server.shutdown()
             server.server_close()
             with lock:
                 pending.clear()
-    env = dict(os.environ, **{args.env: secret}) if args.env else None
+    if args.env:
+        env[args.env] = secret
     # Raising inside subprocess.run makes it kill and reap the command instead of orphaning it.
     previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
         # POSIX encodes the environment with fsencode; use the same bytes for stdin and for redaction.
-        result = subprocess.run(command, input=None if args.env else os.fsencode(secret) + b"\n",
+        # argv[0] is the path the page showed; the file executed is the one it resolved to. A shebang script reached
+        # through a symlink therefore sees the resolved path as $0 (the kernel passes the script path to its
+        # interpreter), so scripts that dispatch on their own name behave as if run by that name.
+        result = subprocess.run([shown, *command[1:]], executable=executable, input=None if args.env else os.fsencode(secret) + b"\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
@@ -447,6 +565,25 @@ def run(args):
         stream.flush()
     # Report a signal-terminated command the way a shell does (128 + signal number).
     return 128 - result.returncode if result.returncode < 0 else result.returncode
+
+
+def isolate(pass_env):
+    """Reduce keyrelay's own process to the allowlisted environment before it requests a secret.
+
+    Restarts as `python -I -S` (which ignores PYTHON* variables, the user site directory, and site-packages) when
+    this interpreter was not started that way or saw loader variables. This cannot undo code that the starting
+    interpreter already ran under the caller's control; the npm launcher starts Python isolated to begin with.
+    """
+    clean = {name: value for name, value in os.environ.items() if base_env(name, pass_env)}
+    if os.name == "nt" or (sys.flags.isolated and sys.flags.no_site and not any(name.startswith(LOADER_PREFIXES) for name in os.environ)):
+        os.environ.clear()
+        os.environ.update(clean)
+        return
+    if not sys.executable:
+        raise RuntimeError("Cannot find the Python interpreter to restart keyrelay isolated")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, "-I", "-S", os.path.abspath(__file__), *sys.argv[1:]], clean)
 
 
 def main():
@@ -468,10 +605,15 @@ def main():
     runner.add_argument("--field", action="append", default=[], metavar="NAME=Label", help="Add a labeled credential field; delivers a JSON object through --env or --stdin")
     runner.add_argument("--note", default="", metavar="Instructions", help="Instructions above the form (plain text, maximum 2000 characters; never include secrets)")
     runner.add_argument("--field-help", action="append", default=[], metavar="NAME=Instructions", help="Help below a named --field (plain text, maximum 1000 characters; never include secrets)")
+    runner.add_argument("--pass-env", action="append", default=[], metavar="NAME",
+                        help="Also pass this variable to the command; it is shown on the approval page. The command "
+                             "otherwise gets only PATH, HOME, USER, LOGNAME, LANG, LC_*, TERM, and TZ")
     runner.add_argument("--allow-http", action="store_true", help=argparse.SUPPRESS)
     runner.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.action == "run":
+            isolate(args.pass_env)
         if args.action == "serve":
             if args.port < 1 or args.port > 65535:
                 raise RuntimeError("Invalid port")
