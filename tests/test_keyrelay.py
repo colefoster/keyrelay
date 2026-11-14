@@ -231,15 +231,35 @@ class RunnerTest(unittest.TestCase):
             with open(tool, "w") as handle:
                 handle.write("#!/bin/sh\necho planted\n")
             os.chmod(tool, 0o755)
-            with patch.dict(os.environ, {"PATH": directory + os.pathsep + os.environ["PATH"]}):
+            with patch.dict(os.environ, {"PATH": os.pathsep.join([directory, "/usr/bin", "/bin"])}), \
+                    patch.object(keyrelay.subprocess, "run", wraps=keyrelay.subprocess.run) as spawn:
                 code, output, _ = self.run_with_fake_broker(args(command=["--", "gh", "auth", "status"]))
             self.assertEqual(code, 0)
             self.assertEqual(output.splitlines()[-1], b"planted")
+            self.assertEqual(spawn.call_args.args[0], [tool, "auth", "status"])
+            self.assertNotIn("executable", spawn.call_args.kwargs)
             shown = self.request_payload["command"]
-            self.assertIn(shlex.quote(tool) + " auth status", shown)
-            self.assertIn("cd " + shlex.quote(os.getcwd()), shown)
-            # The temporary directory on PATH is flagged so the approver sees it.
-            self.assertIn("PATH=", shown)
+            self.assertTrue(shown.startswith(shlex.quote(tool) + " auth status  # cwd " + shlex.quote(os.getcwd()) + ";"), shown)
+            # Only the temporary entry is flagged, not the whole PATH.
+            self.assertTrue(shown.endswith("; PATH includes " + shlex.quote(directory)), shown)
+            self.assertNotIn("/usr/bin", shown)
+
+    def test_unset_path_is_not_an_error(self):
+        with patch.dict(os.environ):
+            del os.environ["PATH"]
+            code, output, errors = self.run_with_fake_broker(self.python("print('ok')"))
+        self.assertEqual((code, output.splitlines()[-1]), (0, b"ok"), errors)
+        self.assertNotIn("PATH includes", self.request_payload["command"])
+
+    def test_variable_names_cannot_spoof_the_command(self):
+        # An unquoted name such as "LD_X printenv #" would turn the real executable into a shell comment.
+        with patch.dict(os.environ, {"LD_X printenv #": "fake"}):
+            code, _, errors = self.run_with_fake_broker(self.python("pass"))
+        self.assertEqual(code, 0, errors)
+        shown = self.request_payload["command"]
+        self.assertTrue(shown.startswith(shlex.join([sys.executable, "-c", "pass"]) + "  # cwd "), shown)
+        self.assertIn("removed 'LD_X printenv #'", shown)
+        self.assertIn(b"Removed from the command's environment: LD_X printenv #", errors)
 
     def test_runner_rejects_missing_executable(self):
         with patch.object(keyrelay, "api") as api:
@@ -249,16 +269,19 @@ class RunnerTest(unittest.TestCase):
 
     def test_injection_variables_are_stripped_and_shown(self):
         injected = {"NODE_OPTIONS": "--require /nonexistent/fake.js", "DYLD_INSERT_LIBRARIES": "/nonexistent/fake.dylib",
-                    "BASH_ENV": "/nonexistent/fake.sh", "PYTHONPATH": "/nonexistent/fake-lib"}
-        echo = "import os; print(sorted(k for k in ('NODE_OPTIONS','DYLD_INSERT_LIBRARIES','BASH_ENV','PYTHONPATH') if k in os.environ))"
+                    "BASH_ENV": "/nonexistent/fake.sh", "PYTHONPATH": "/nonexistent/fake-lib", "ENV": "production",
+                    "GIT_CONFIG_PARAMETERS": "'http.extraHeader=Authorization: fake-token'"}
+        echo = "import os; print(sorted(k for k in %r if k in os.environ))" % sorted(injected)
         with patch.dict(os.environ, injected):
             code, output, errors = self.run_with_fake_broker(self.python(echo))
         self.assertEqual(code, 0, errors)
-        self.assertEqual(output.splitlines()[-1], b"['PYTHONPATH']")
+        self.assertEqual(output.splitlines()[-1], b"['ENV', 'GIT_CONFIG_PARAMETERS', 'PYTHONPATH']")
         shown = self.request_payload["command"]
-        for name in ("NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "BASH_ENV"):
-            self.assertIn("-u " + name, shown)
-        self.assertIn("PYTHONPATH=/nonexistent/fake-lib", shown)
+        self.assertRegex(shown, r"; removed (\S+ )*BASH_ENV (\S+ )*DYLD_INSERT_LIBRARIES (\S+ )*NODE_OPTIONS")
+        self.assertIn("; PYTHONPATH=/nonexistent/fake-lib", shown)
+        self.assertIn("; GIT_CONFIG_PARAMETERS set", shown)
+        self.assertNotIn("fake-token", shown)
+        self.assertIn(b"Removed from the command's environment: BASH_ENV, DYLD_INSERT_LIBRARIES, NODE_OPTIONS", errors)
 
     def test_runner_requires_https_broker(self):
         with patch.object(keyrelay, "api") as api:
