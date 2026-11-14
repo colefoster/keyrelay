@@ -237,6 +237,7 @@ class RunnerTest(unittest.TestCase):
     def test_request_shows_resolved_executable_and_cwd(self):
         # A planted tool earlier on PATH must appear as its absolute path, not the bare name the agent typed.
         with tempfile.TemporaryDirectory() as directory:
+            directory = os.path.realpath(directory)
             tool = os.path.join(directory, "gh")
             with open(tool, "w") as handle:
                 handle.write("#!/bin/sh\necho planted\n")
@@ -247,7 +248,7 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(output.splitlines()[-1], b"planted")
             self.assertEqual(spawn.call_args.args[0], [tool, "auth", "status"])
-            self.assertNotIn("executable", spawn.call_args.kwargs)
+            self.assertEqual(spawn.call_args.kwargs["executable"], tool)
             shown = self.request_payload["command"]
             self.assertTrue(shown.startswith(shlex.quote(tool) + " auth status  # cwd " + shlex.quote(os.getcwd()) + ";"), shown)
             # Only the writable entry is flagged, not the whole PATH.

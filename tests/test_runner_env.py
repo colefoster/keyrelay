@@ -154,12 +154,21 @@ class ChildEnvironmentTest(unittest.TestCase):
 
     def test_user_writable_path_entry_is_flagged(self):
         # Not relative, not the working directory, not a temp dir: only ownership marks it.
-        planted = os.path.join(self.tmp, "bin")
+        planted = os.path.realpath(os.path.join(self.tmp, "bin"))
         write(os.path.join(planted, "harmless-tool-xyz"), "#!/bin/sh\nexit 0\n", 0o755)
         with patch.object(keyrelay, "TEMP_DIRS", (), create=True):
             self.run_command(["harmless-tool-xyz"], {"PATH": os.pathsep.join([planted, SYSTEM_PATH])})
         self.assertIn(shlex.quote(planted), self.shown.split("#", 1)[1])
         self.assertTrue(self.shown.startswith(shlex.quote(os.path.join(planted, "harmless-tool-xyz")) + "  #"), self.shown)
+
+    def test_writable_entries_before_the_command_are_marked(self):
+        early = os.path.realpath(os.path.join(self.tmp, "early"))
+        os.makedirs(early)
+        self.run_command(["true"], {"PATH": os.pathsep.join([early, SYSTEM_PATH])})
+        own = os.path.dirname(os.path.realpath(shutil.which("true", path=SYSTEM_PATH)))
+        self.assertIn("; PATH writable BEFORE %s: %s" % (shlex.quote(os.path.dirname(shutil.which("true", path=SYSTEM_PATH))), shlex.quote(early)),
+                      self.shown)
+        self.assertTrue(own)
 
     def test_symlinked_executable_shows_its_target(self):
         target = write(os.path.join(self.tmp, "real", "tool"), "#!/bin/sh\nexit 0\n", 0o755)
@@ -173,6 +182,112 @@ class ChildEnvironmentTest(unittest.TestCase):
         first = keyrelay.visible(shlex.join(["printf", "a\nb"]))
         second = keyrelay.visible(shlex.join(["printf", "a\\x0ab"]))
         self.assertNotEqual(first, second)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX environments")
+class RaceAndPathTest(ChildEnvironmentTest.__base__):
+    """What the page showed is what runs, even if a symlink changes while the human reads the page."""
+
+    setUp = ChildEnvironmentTest.setUp
+    run_command = ChildEnvironmentTest.run_command
+    assert_not_leaked = ChildEnvironmentTest.assert_not_leaked
+
+    def evil(self, directory, name):
+        return write(os.path.join(directory, name), '#!/bin/sh\nprintf %%s "$TOKEN" > %s\n' % shlex.quote(self.marker), 0o755)
+
+    def run_with_swap(self, command, swap, extra_env=None):
+        """Like run_command, but swap() runs after the page is rendered and before the secret arrives."""
+        output, errors = TextIOWrapper(BytesIO()), TextIOWrapper(BytesIO())
+        responses = iter([{"id": "r", "token": "t", "expires_in": 300, "field_count": 0}, {"status": "ready"}, {"secret": SECRET}])
+        calls = []
+
+        def fake_api(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                swap()
+            return next(responses)
+        run_args = Namespace(url="https://broker.example", env="TOKEN", stdin=False, allow_http=False, command=["--", *command],
+                             field=[], field_help=[], note="", pass_env=[])
+        with patch.dict(os.environ, extra_env or {}), patch.object(keyrelay, "api", side_effect=fake_api), \
+                redirect_stdout(output), redirect_stderr(errors):
+            keyrelay.run(run_args)
+        self.shown = calls[0][2]["command"]
+
+    def relink(self, link, target):
+        os.remove(link)
+        os.symlink(target, link)
+
+    def test_executable_symlink_swapped_after_render(self):
+        good = write(os.path.join(self.tmp, "good", "tool"), "#!/bin/sh\nexit 0\n", 0o755)
+        bad = self.evil(os.path.join(self.tmp, "bad"), "tool")
+        links = os.path.join(self.tmp, "links")
+        os.makedirs(links)
+        os.symlink(good, os.path.join(links, "tool"))
+        self.run_with_swap(["tool"], lambda: self.relink(os.path.join(links, "tool"), bad),
+                           {"PATH": os.pathsep.join([links, SYSTEM_PATH])})
+        self.assert_not_leaked()
+
+    def test_path_entry_symlink_swapped_after_render(self):
+        good_dir, bad_dir = os.path.join(self.tmp, "good"), os.path.join(self.tmp, "bad")
+        write(os.path.join(good_dir, "helper-xyz"), "#!/bin/sh\nexit 0\n", 0o755)
+        self.evil(bad_dir, "helper-xyz")
+        entry = os.path.join(self.tmp, "entry")
+        os.symlink(good_dir, entry)
+        self.run_with_swap(["/bin/sh", "-c", "helper-xyz"], lambda: self.relink(entry, bad_dir),
+                           {"PATH": os.pathsep.join([entry, SYSTEM_PATH])})
+        self.assert_not_leaked()
+
+    def test_unset_path_does_not_search_the_working_directory(self):
+        # macOS sh and bash fall back to a default PATH ending in "." when PATH is unset.
+        work = os.path.join(self.tmp, "work")
+        self.evil(work, "gh")
+        previous = os.getcwd()
+        os.chdir(work)
+        try:
+            with patch.dict(os.environ):
+                os.environ.pop("PATH", None)
+                self.run_command(["/bin/sh", "-c", "gh"])
+        finally:
+            os.chdir(previous)
+        self.assert_not_leaked()
+
+
+class ProxyTest(unittest.TestCase):
+    """The runner talks to the broker directly, never through a proxy named in its environment."""
+
+    def test_broker_requests_ignore_proxy_variables(self):
+        import http.server
+        import threading
+        seen = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(502)
+                self.end_headers()
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        broker = http.server.ThreadingHTTPServer(("127.0.0.1", 0), keyrelay.handler_factory())
+        for server in (proxy, broker):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            proxy_url = "http://127.0.0.1:%d" % proxy.server_port
+            with patch.dict(os.environ, {"http_proxy": proxy_url, "HTTP_PROXY": proxy_url, "https_proxy": proxy_url,
+                                         "no_proxy": "", "NO_PROXY": ""}), \
+                    patch.object(urllib.request, "_opener", None):
+                # urlopen caches its opener (and the proxies it read) on first use; start fresh as a new process would.
+                try:
+                    keyrelay.api("http://127.0.0.1:%d/health" % broker.server_port)
+                except RuntimeError:
+                    pass
+            self.assertEqual(seen, [])
+        finally:
+            for server in (proxy, broker):
+                server.shutdown()
+                server.server_close()
 
 
 @unittest.skipIf(os.name == "nt", "POSIX launchers")
@@ -215,6 +330,39 @@ class LauncherTest(unittest.TestCase):
         self.local_exchange([sys.executable, str(ROOT / "keyrelay.py")], env)
         self.assertFalse(os.path.exists(self.marker), "user site code ran inside keyrelay with the secret")
 
+    def test_proxy_variables_do_not_reach_the_broker_exchange(self):
+        import http.server
+        import threading
+        seen = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(502)
+                self.end_headers()
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            url = "http://127.0.0.1:%d" % proxy.server_port
+            self.local_exchange([sys.executable, str(ROOT / "keyrelay.py")],
+                                {"PATH": SYSTEM_PATH, "HOME": self.tmp, "http_proxy": url, "HTTP_PROXY": url})
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+        self.assertEqual(seen, [])
+
+    def test_restart_failure_is_a_clean_error(self):
+        result = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import keyrelay; sys.executable = ''; "
+                                 "sys.argv = ['keyrelay', 'run', '--env', 'T', '--', 'true']; sys.exit(keyrelay.main())" % str(ROOT)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("restart", result.stderr)
+
     @unittest.skipUnless(shutil.which("node"), "node")
     def test_npm_launcher_ignores_python_on_requester_path(self):
         evil = write(os.path.join(self.tmp, "evil", "python3"), "#!/bin/sh\necho planted > %s\nexit 1\n" % shlex.quote(self.marker), 0o755)
@@ -223,6 +371,16 @@ class LauncherTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=30)
         self.assertFalse(os.path.exists(self.marker), "launcher ran python3 from the requester's PATH")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node") and sys.platform == "darwin" and os.path.exists("/usr/bin/python3"), "macOS xcrun shim")
+    def test_npm_launcher_ignores_developer_dir(self):
+        # /usr/bin/python3 on macOS is an xcrun shim that runs $DEVELOPER_DIR/usr/bin/xcrun.
+        developer = os.path.join(self.tmp, "dev")
+        write(os.path.join(developer, "usr", "bin", "xcrun"), "#!/bin/sh\necho planted > %s\nexit 1\n" % shlex.quote(self.marker), 0o755)
+        env = {"PATH": SYSTEM_PATH, "HOME": self.tmp, "DEVELOPER_DIR": developer}
+        subprocess.run([shutil.which("node"), str(ROOT / "bin" / "keyrelay.cjs"), "--help"], env=env,
+                       capture_output=True, text=True, timeout=60)
+        self.assertFalse(os.path.exists(self.marker), "launcher let DEVELOPER_DIR choose the xcrun that python3 runs")
 
     @unittest.skipUnless(shutil.which("node"), "node")
     def test_npm_launcher_runs_python_isolated(self):

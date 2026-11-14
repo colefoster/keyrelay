@@ -9,8 +9,20 @@ const fixed = ['/usr/bin/python3', '/opt/homebrew/bin/python3', '/usr/local/bin/
 const candidates = process.platform === 'win32'
   ? [['py', '-3'], ['python3'], ['python']]
   : fixed.filter(file => fs.existsSync(file)).map(file => [file]);
-// -I ignores PYTHON* variables and the user site directory; -S skips site-packages. Loader variables are dropped.
-const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DYLD_|LD_)/.test(name)));
+// -I ignores PYTHON* variables and the user site directory; -S skips site-packages. On POSIX, Python also gets
+// only the variables the command may receive (plus any --pass-env names): /usr/bin/python3 on macOS is an xcrun
+// shim that DEVELOPER_DIR and friends can redirect, so those are never passed, even when named.
+const args = process.argv.slice(2);
+const named = new Set();
+for (let i = 0; i < args.length && args[i] !== '--'; i++) {
+  if (args[i] === '--pass-env' && i + 1 < args.length) named.add(args[++i]);
+  else if (args[i].startsWith('--pass-env=')) named.add(args[i].slice('--pass-env='.length));
+}
+const base = name => ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TERM', 'TZ'].includes(name) || name.startsWith('LC_');
+const never = name => /^(DYLD_|LD_|NODE_|DEVELOPER_DIR$|SDKROOT$|TOOLCHAINS$|xcrun_)/i.test(name);
+const env = process.platform === 'win32'
+  ? Object.fromEntries(Object.entries(process.env).filter(([name]) => !never(name)))
+  : Object.fromEntries(Object.entries(process.env).filter(([name]) => (base(name) || named.has(name)) && !never(name)));
 const python = candidates.find(([program, ...args]) => {
   const result = spawnSync(program, [...args, '-I', '-S', '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'], { stdio: 'ignore', env });
   return result.status === 0;
@@ -21,7 +33,6 @@ if (!python) {
   process.exit(1);
 }
 const [program, ...prefix] = python;
-const args = process.argv.slice(2);
 const child = spawn(program, [...prefix, '-I', '-S', path.join(__dirname, '..', 'keyrelay.py'), ...(args.length ? args : ['--help'])], { stdio: 'inherit', env });
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => child.kill(signal));
