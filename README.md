@@ -23,8 +23,9 @@ Open the printed link, enter anything, and select **Send once**. `printenv` prin
 `keyrelay run --env NAME` asks you for the secret, then `-- your command` runs with it as `$NAME`.
 Use `--stdin` instead for tools that read the secret from standard input.
 The approval page shows the command's resolved path, working directory, and lookup variables such as
-`PYTHONPATH`; Keyrelay removes code-injection variables (`DYLD_*`, `LD_*`, `NODE_OPTIONS`, `BASH_ENV`,
-`PERL5OPT`, `RUBYOPT`) from the command's environment and names them on stderr.
+`PYTHONPATH`, with control characters escaped. Keyrelay removes code-injection variables (`DYLD_*`, `LD_*`,
+`NODE_OPTIONS`, `BASH_ENV`, `PERL5OPT`, `RUBYOPT`, `ZDOTDIR`, `PYTHONUSERBASE`, `GIT_CONFIG_PARAMETERS`,
+`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, `GIT_CONFIG_VALUE_*`) from the command's environment and names them on stderr.
 
 ## Use with a coding agent
 

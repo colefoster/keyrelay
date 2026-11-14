@@ -157,6 +157,13 @@ class BrokerTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        # Hermetic: the approval text and the child's environment depend on os.environ, so start from a known one.
+        clean = {"PATH": os.pathsep.join(["/usr/bin", "/bin"]), "HOME": tempfile.gettempdir(), "LC_ALL": "C.UTF-8"}
+        environ = patch.dict(os.environ, clean, clear=True)
+        environ.start()
+        self.addCleanup(environ.stop)
+
     def run_with_fake_broker(self, run_args, secret="test-secret"):
         output, errors = TextIOWrapper(BytesIO()), TextIOWrapper(BytesIO())
         fields = len(run_args.field)
@@ -270,18 +277,36 @@ class RunnerTest(unittest.TestCase):
     def test_injection_variables_are_stripped_and_shown(self):
         injected = {"NODE_OPTIONS": "--require /nonexistent/fake.js", "DYLD_INSERT_LIBRARIES": "/nonexistent/fake.dylib",
                     "BASH_ENV": "/nonexistent/fake.sh", "PYTHONPATH": "/nonexistent/fake-lib", "ENV": "production",
-                    "GIT_CONFIG_PARAMETERS": "'http.extraHeader=Authorization: fake-token'"}
+                    "GIT_CONFIG_PARAMETERS": "'http.extraHeader=Authorization: fake-token'",
+                    "ZDOTDIR": "/nonexistent/fake-zdot", "PYTHONUSERBASE": "/nonexistent/fake-userbase",
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.sshCommand",
+                    "GIT_CONFIG_VALUE_0": "/nonexistent/fake-ssh fake-token"}
         echo = "import os; print(sorted(k for k in %r if k in os.environ))" % sorted(injected)
         with patch.dict(os.environ, injected):
             code, output, errors = self.run_with_fake_broker(self.python(echo))
         self.assertEqual(code, 0, errors)
-        self.assertEqual(output.splitlines()[-1], b"['ENV', 'GIT_CONFIG_PARAMETERS', 'PYTHONPATH']")
+        self.assertEqual(output.splitlines()[-1], b"['ENV', 'PYTHONPATH']")
         shown = self.request_payload["command"]
-        self.assertRegex(shown, r"; removed (\S+ )*BASH_ENV (\S+ )*DYLD_INSERT_LIBRARIES (\S+ )*NODE_OPTIONS")
+        removed = ("BASH_ENV DYLD_INSERT_LIBRARIES GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_PARAMETERS "
+                   "GIT_CONFIG_VALUE_0 NODE_OPTIONS PYTHONUSERBASE ZDOTDIR")
+        self.assertIn("; removed " + removed + ";", shown)
         self.assertIn("; PYTHONPATH=/nonexistent/fake-lib", shown)
-        self.assertIn("; GIT_CONFIG_PARAMETERS set", shown)
         self.assertNotIn("fake-token", shown)
-        self.assertIn(b"Removed from the command's environment: BASH_ENV, DYLD_INSERT_LIBRARIES, NODE_OPTIONS", errors)
+        self.assertIn(b"Removed from the command's environment: " + ", ".join(removed.split()).encode(), errors)
+
+    def test_control_characters_are_escaped_in_the_approval_text(self):
+        # A newline or bidi override could otherwise push the real command out of view on the page.
+        with patch.dict(os.environ, {"PYTHONPATH": "/nonexistent/a\nb\u202e"}):
+            code, _, errors = self.run_with_fake_broker(self.python("pass\n#\tpass"))
+        self.assertEqual(code, 0, errors)
+        shown = self.request_payload["command"]
+        self.assertTrue(shown.isprintable(), shown)
+        self.assertIn("pass\\x0a#\\x09pass", shown)
+        self.assertIn("a\\x0ab\\u202e", shown)
+
+    def test_page_preserves_whitespace(self):
+        self.assertIn("white-space:pre-wrap", keyrelay.page(
+            {"status": "waiting", "fields": [], "note": "", "target": "T", "command": "a\nb"}, "id"))
 
     def test_runner_requires_https_broker(self):
         with patch.object(keyrelay, "api") as api:

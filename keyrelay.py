@@ -32,11 +32,13 @@ MIN_REDACT = 4
 REQUEST_TIMEOUT = 10
 # Default Host for --auth whois: the author's reverse-proxy deployment, whose unit predates --host.
 WHOIS_HOST = "key.colefoster.ca"
-STRIPPED_ENV = {"NODE_OPTIONS", "BASH_ENV", "PERL5OPT", "RUBYOPT"}
+# ZDOTDIR picks the .zshenv every zsh runs; PYTHONUSERBASE picks a site dir whose .pth files run at startup;
+# GIT_CONFIG_* set arbitrary Git config (core.sshCommand, core.fsmonitor) and can carry credentials.
+STRIPPED_ENV = {"NODE_OPTIONS", "BASH_ENV", "PERL5OPT", "RUBYOPT", "ZDOTDIR", "PYTHONUSERBASE",
+                "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"}
+STRIPPED_PREFIXES = ("DYLD_", "LD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 SHOWN_ENV = ("NODE_PATH", "PYTHONPATH", "PYTHONHOME", "PERL5LIB", "RUBYLIB", "GIT_SSH", "GIT_SSH_COMMAND",
-             "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_PARAMETERS")
-# Shown by name only: Git config parameters can carry credentials.
-MASKED_ENV = {"GIT_CONFIG_PARAMETERS"}
+             "GIT_EXEC_PATH", "GIT_ASKPASS", "GIT_CONFIG_GLOBAL")
 TEMP_DIRS = (tempfile.gettempdir(), "/tmp", "/var/tmp")
 pending = {}
 lock = threading.Lock()
@@ -82,7 +84,7 @@ HEAD = """<!doctype html><html lang="en"><meta charset="utf-8">
   main{box-sizing:border-box;width:min(34rem,100%%);padding:2rem}
   .eyebrow{color:#67e8f9;font-size:.85rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
   h1{font-size:2rem;margin:.4rem 0 1.5rem}dl{background:#1e293b;border-radius:12px;padding:1rem 1.2rem;overflow-wrap:anywhere}
-  dt{color:#94a3b8;font-size:.85rem;margin-top:.8rem}dt:first-child{margin-top:0}dd{margin:.2rem 0 0;font-family:ui-monospace,monospace}
+  dt{color:#94a3b8;font-size:.85rem;margin-top:.8rem}dt:first-child{margin-top:0}dd{margin:.2rem 0 0;font-family:ui-monospace,monospace;white-space:pre-wrap}
   label{display:block;margin:1.4rem 0 .5rem}input,button{box-sizing:border-box;width:100%%;padding:.85rem;border-radius:8px;font:inherit}
   input{background:#fff;border:0;color:#111827}button{background:#67e8f9;border:0;color:#082f49;font-weight:700;margin-top:.8rem;cursor:pointer}
   button:disabled{opacity:.5;cursor:wait}p{color:#cbd5e1;line-height:1.5}#message{color:#67e8f9}#message.error{color:#fca5a5}
@@ -393,6 +395,11 @@ def parse_fields(args):
     return fields
 
 
+def visible(text):
+    """Escape characters that a page could collapse or hide (newlines, tabs, terminal and bidi controls)."""
+    return "".join(c if c.isprintable() else "\\x%02x" % ord(c) if ord(c) < 256 else "\\u%04x" % ord(c) for c in text)
+
+
 def under(path, root):
     path, root = os.path.realpath(path), os.path.realpath(root)
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
@@ -405,19 +412,18 @@ def prepare(command):
         raise RuntimeError("Command not found: " + command[0])
     executable, cwd = os.path.abspath(executable), os.getcwd()
     # Variables that make a loader or interpreter run caller-chosen code are removed; ones that only redirect lookups are shown.
-    stripped = sorted(name for name in os.environ if name in STRIPPED_ENV or name.startswith(("DYLD_", "LD_")))
+    stripped = sorted(name for name in os.environ if name in STRIPPED_ENV or name.startswith(STRIPPED_PREFIXES))
     env = {name: value for name, value in os.environ.items() if name not in stripped}
     # Every word is shlex-quoted, so the first bare " # " always starts this context and nothing in it can hide the command.
     context = ["cwd " + shlex.quote(cwd)]
     if stripped:
         context.append("removed " + " ".join(shlex.quote(name) for name in stripped))
-    context += [shlex.quote(name) + " set" if name in MASKED_ENV else shlex.quote(name + "=" + env[name])
-                for name in SHOWN_ENV if name in env]
+    context += [shlex.quote(name + "=" + env[name]) for name in SHOWN_ENV if name in env]
     risky = [entry for entry in env.get("PATH", "").split(os.pathsep) if "PATH" in env and (
         not os.path.isabs(entry) or under(entry, cwd) or any(under(entry, temp) for temp in TEMP_DIRS))]
     if risky:
         context.append("PATH includes " + " ".join(shlex.quote(entry) for entry in risky))
-    description = shlex.join([executable, *command[1:]]) + "  # " + "; ".join(context)
+    description = visible(shlex.join([executable, *command[1:]]) + "  # " + "; ".join(context))
     if len(description) > 2000:
         raise RuntimeError("Command, directory, and flagged environment exceed 2000 characters")
     return executable, env, stripped, description
