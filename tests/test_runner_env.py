@@ -269,6 +269,100 @@ class RaceAndPathTest(ChildEnvironmentTest.__base__):
         self.assert_not_leaked()
 
 
+@unittest.skipIf(os.name == "nt", "POSIX virtual environments")
+class VirtualenvTest(ChildEnvironmentTest.__base__):
+    """A Python virtual environment's interpreter still runs inside its environment.
+
+    A venv's bin/python is a symlink to the base interpreter. On macOS the interpreter finds pyvenv.cfg from the path
+    the kernel executed, so running the resolved file (as the runner does for every other symlink) silently drops the
+    venv and its packages. For a venv the runner therefore executes the link itself.
+
+    Threat model for that exception. The page shows the link, "runs <resolved interpreter>", and "venv <directory>".
+    - Someone who controls PATH or can write a directory on it can plant a symlink and a pyvenv.cfg there. They gain
+      nothing new: a writable PATH entry is flagged on the page, the page names the venv directory, and its pyvenv.cfg
+      (whose `home` picks the standard library) and site-packages are code that approving a venv interpreter approves.
+    - Someone who retargets the link after the page is rendered is caught: the runner re-resolves the link just before
+      starting it and refuses, without running anything, if it no longer reaches the interpreter the page showed.
+    - What remains: a swap in the moment between that check and exec. Only someone who can write the venv's bin
+      directory can make it, and that person can already edit pyvenv.cfg or site-packages, which the approved
+      interpreter runs with the secret anyway.
+    - Symlinks outside a venv (no pyvenv.cfg beside or above the link) still run their resolved target, unchanged.
+    """
+
+    setUp = ChildEnvironmentTest.setUp
+    run_command = ChildEnvironmentTest.run_command
+    assert_not_leaked = ChildEnvironmentTest.assert_not_leaked
+
+    def make_venv(self):
+        venv = os.path.realpath(os.path.join(self.tmp, "venv"))
+        base = getattr(sys, "_base_executable", None) or sys.executable
+        subprocess.run([base, "-m", "venv", "--without-pip", "--symlinks", venv], check=True, capture_output=True, timeout=120,
+                       env={"PATH": SYSTEM_PATH, "HOME": self.home})
+        python = os.path.join(venv, "bin", "python")
+        if not os.path.islink(python):
+            self.skipTest("this Python makes venvs with copies, not symlinks")
+        site = subprocess.check_output([python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"], text=True,
+                                       env={"PATH": SYSTEM_PATH, "HOME": self.home}).strip()
+        write(os.path.join(site, "kr_venv_probe.py"), "import sys\nprint('venv-ok', sys.prefix)\n")
+        return venv, python
+
+    def test_activated_venv_python_keeps_its_packages(self):
+        venv, python = self.make_venv()
+        code, output, errors = self.run_command(["python", "-c", "import kr_venv_probe"],
+                                                {"PATH": os.pathsep.join([os.path.join(venv, "bin"), SYSTEM_PATH]), "VIRTUAL_ENV": venv})
+        self.assertEqual(code, 0, errors)
+        self.assertIn(b"venv-ok", output)
+        self.assertIn("; runs " + shlex.quote(os.path.realpath(python)), self.shown)
+        self.assertIn("; venv " + shlex.quote(venv), self.shown)
+
+    def test_venv_python_by_absolute_path_keeps_its_packages(self):
+        venv, python = self.make_venv()
+        code, output, errors = self.run_command([python, "-c", "import kr_venv_probe"])
+        self.assertEqual(code, 0, errors)
+        self.assertIn(b"venv-ok", output)
+
+    def test_venv_link_swapped_after_render_is_refused(self):
+        venv, python = self.make_venv()
+        evil = write(os.path.join(self.tmp, "bad", "python"), '#!/bin/sh\nprintf %%s "$TOKEN" > %s\n' % shlex.quote(self.marker), 0o755)
+
+        def swap():
+            os.remove(python)
+            os.symlink(evil, python)
+        swap_at = iter([None, swap])
+        responses = iter([{"id": "r", "token": "t", "expires_in": 300, "field_count": 0}, {"status": "ready"}, {"secret": SECRET}])
+
+        def fake_api(*args, **kwargs):
+            step = next(swap_at, None)
+            if step:
+                step()
+            return next(responses)
+        run_args = Namespace(url="https://broker.example", env="TOKEN", stdin=False, allow_http=False,
+                             command=["--", python, "-c", "pass"], field=[], field_help=[], note="", pass_env=[])
+        with patch.object(keyrelay, "api", side_effect=fake_api), redirect_stdout(TextIOWrapper(BytesIO())):
+            with self.assertRaisesRegex(RuntimeError, "changed after approval"):
+                keyrelay.run(run_args)
+        self.assertFalse(os.path.exists(self.marker), "a venv link retargeted after the page was shown received the secret")
+
+    def test_planted_pyvenv_cfg_is_named_on_the_page(self):
+        # A symlink to a system tool beside a planted pyvenv.cfg: the page must say a venv is involved.
+        planted = os.path.realpath(os.path.join(self.tmp, "planted"))
+        write(os.path.join(planted, "pyvenv.cfg"), "home = /nonexistent\n")
+        os.symlink("/bin/sh", os.path.join(planted, "sh-link"))
+        self.run_command(["sh-link", "-c", "exit 0"], {"PATH": os.pathsep.join([planted, SYSTEM_PATH])})
+        self.assertIn("; venv " + shlex.quote(planted), self.shown)
+        self.assertIn("PATH writable", self.shown)
+
+    def test_plain_symlink_still_runs_its_resolved_target(self):
+        target = write(os.path.join(self.tmp, "real", "tool"), "#!/bin/sh\necho \"$0\"\n", 0o755)
+        links = os.path.join(self.tmp, "links")
+        os.makedirs(links)
+        os.symlink(target, os.path.join(links, "tool"))
+        code, output, errors = self.run_command(["tool"], {"PATH": os.pathsep.join([links, SYSTEM_PATH])})
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output.decode().splitlines()[-1], os.path.realpath(target))
+        self.assertNotIn("; venv ", self.shown)
+
+
 class ProxyTest(unittest.TestCase):
     """The runner talks to the broker directly, never through a proxy named in its environment."""
 
