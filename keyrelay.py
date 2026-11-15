@@ -3,10 +3,12 @@
 
 import argparse
 import html
+import ipaddress
 import json
 import os
 import secrets
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -25,6 +27,18 @@ TTL = 300
 POLL_SECONDS = 2
 # Shorter field values would redact ordinary text such as "1" or "yes" throughout the output.
 MIN_REDACT = 4
+# Socket timeout per request so a stalled client cannot hold a handler thread forever.
+REQUEST_TIMEOUT = 10
+# The command's environment is an allowlist: too many variables make some program run other code (HOME and
+# XDG_CONFIG_HOME pick startup and config files, SHELLOPTS+PS4, PERLLIB, LUA_INIT, GIT_CONFIG_*, ...).
+# These pass through unshown: they name a locale, terminal, or time zone, not code. PATH passes and is checked;
+# HOME, USER, and LOGNAME come from the account database. Anything else needs --pass-env, which shows it.
+BASE_ENV = ("LANG", "TERM", "TZ")
+BASE_PREFIXES = ("LC_",)
+# Windows programs fail without these; none of the variables above exist there in the same form.
+WINDOWS_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
+# Loader variables run code before any program starts; keyrelay never passes them on, even when asked.
+LOADER_PREFIXES = ("DYLD_", "LD_")
 pending = {}
 lock = threading.Lock()
 
@@ -42,6 +56,11 @@ def reply(handler, status, data, content_type="application/json; charset=utf-8")
     handler.wfile.write(body)
 
 
+# The broker is on loopback or the Tailnet: never send a request, or the secret in its reply, through a proxy
+# that the caller's environment names.
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def api(url, method="GET", data=None, token=None):
     headers = {"Accept": "application/json"}
     if data is not None:
@@ -51,7 +70,7 @@ def api(url, method="GET", data=None, token=None):
     payload = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=payload, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as response:
+        with DIRECT.open(req, timeout=15) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         try:
@@ -69,7 +88,7 @@ HEAD = """<!doctype html><html lang="en"><meta charset="utf-8">
   main{box-sizing:border-box;width:min(34rem,100%%);padding:2rem}
   .eyebrow{color:#67e8f9;font-size:.85rem;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
   h1{font-size:2rem;margin:.4rem 0 1.5rem}dl{background:#1e293b;border-radius:12px;padding:1rem 1.2rem;overflow-wrap:anywhere}
-  dt{color:#94a3b8;font-size:.85rem;margin-top:.8rem}dt:first-child{margin-top:0}dd{margin:.2rem 0 0;font-family:ui-monospace,monospace}
+  dt{color:#94a3b8;font-size:.85rem;margin-top:.8rem}dt:first-child{margin-top:0}dd{margin:.2rem 0 0;font-family:ui-monospace,monospace;white-space:pre-wrap}
   label{display:block;margin:1.4rem 0 .5rem}input,button{box-sizing:border-box;width:100%%;padding:.85rem;border-radius:8px;font:inherit}
   input{background:#fff;border:0;color:#111827}button{background:#67e8f9;border:0;color:#082f49;font-weight:700;margin-top:.8rem;cursor:pointer}
   button:disabled{opacity:.5;cursor:wait}p{color:#cbd5e1;line-height:1.5}#message{color:#67e8f9}#message.error{color:#fca5a5}
@@ -198,10 +217,36 @@ def valid_field(field):
             and isinstance(field.get("help", ""), str) and len(field.get("help", "")) <= 1000)
 
 
-def handler_factory(allowed_email=None, host=None):
-    """Local mode when allowed_email is None; otherwise Tailscale Serve mode for that login at that exact host."""
+def tailnet_login(ip):
+    """Tailscale login that owns a Tailnet address, from the local tailscaled; None on any doubt.
+
+    Only IPv4 Tailnet addresses (100.64.0.0/10) are accepted, so the reverse proxy must listen on the Tailnet IPv4 address.
+    """
+    try:
+        if ipaddress.ip_address(ip) not in ipaddress.ip_network("100.64.0.0/10"):
+            return None
+        result = subprocess.run(["tailscale", "whois", "--json", ip], capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            return None
+        login = json.loads(result.stdout).get("UserProfile", {}).get("LoginName")
+        return login if isinstance(login, str) else None
+    except (ValueError, AttributeError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def handler_factory(allowed_email=None, host=None, auth="serve"):
+    """Local mode when allowed_email is None; otherwise only that login at that exact host.
+
+    auth="serve": identity from the Tailscale-User-Login header, which only Tailscale Serve may set.
+    auth="whois": identity from `tailscale whois` of X-Real-IP, set by a reverse proxy on this host;
+    identity headers from the client are never read.
+    """
+    if allowed_email is not None and (auth not in ("serve", "whois") or not host):
+        raise ValueError("serve and whois modes need an auth mode and a host")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT
+
         def log_message(self, format, *args):
             # Never log request URLs or headers; they may contain sensitive metadata.
             pass
@@ -214,6 +259,9 @@ def handler_factory(allowed_email=None, host=None):
                 pass
 
         def login(self):
+            if auth == "whois":
+                # The broker listens on localhost, so X-Real-IP comes from the local proxy, which overwrites it.
+                return tailnet_login(self.headers.get("X-Real-IP", ""))
             # Trustworthy only behind Tailscale Serve, which sets this header and replaces client-supplied copies.
             return self.headers.get("Tailscale-User-Login")
 
@@ -222,7 +270,9 @@ def handler_factory(allowed_email=None, host=None):
                 # Exact authority prevents DNS rebinding; do not trust proxy headers.
                 expected = "127.0.0.1:%d" % self.server.server_port
                 return self.client_address[0] == "127.0.0.1" and self.headers.get("Host") == expected
-            return self.headers.get("Host") == host and (self.login() or "").lower() == allowed_email.lower()
+            # Host first, so a wrong Host never costs a whois call.
+            return ((self.headers.get("Host") or "").lower() == host.lower()
+                    and (self.login() or "").lower() == allowed_email.lower())
 
         def read_json(self):
             try:
@@ -232,60 +282,70 @@ def handler_factory(allowed_email=None, host=None):
                 return json.loads(self.rfile.read(size))
             except ValueError:
                 return None
+            except OSError:
+                # Timed out or dropped mid-body.
+                self.close_connection = True
+                return None
 
         def route(self):
             if not self.authorized():
                 return reply(self, 403, {"error": "Local access denied" if allowed_email is None else "Tailscale user is not allowed"})
-            origin = self.headers.get("Origin")
-            if self.command == "POST" and origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
-                return reply(self, 403, {"error": "Invalid origin"})
+            origin, host_header = self.headers.get("Origin"), self.headers.get("Host")
+            if self.command == "POST" and origin:
+                try:
+                    same = host_header is not None and urllib.parse.urlsplit(origin).netloc.lower() == host_header.lower()
+                except ValueError:
+                    same = False
+                if not same:
+                    return reply(self, 403, {"error": "Invalid origin"})
             path = urllib.parse.urlsplit(self.path).path
+            if self.command == "GET" and path == "/":
+                return reply(self, 200, home_page(), "text/html; charset=utf-8")
+            if self.command == "GET" and path == "/health":
+                return reply(self, 200, {"ok": True})
             parts = path.strip("/").split("/")
+            # Read the body and send the reply outside the lock, so a slow client cannot stall other requests.
+            body = self.read_json() if self.command == "POST" else None
+            result = (404, {"error": "Not found"})
             with lock:
                 now = time.monotonic()
                 for request_id in [key for key, item in pending.items() if item["expires"] < now]:
                     del pending[request_id]
-                if self.command == "GET" and path == "/":
-                    return reply(self, 200, home_page(), "text/html; charset=utf-8")
-                if self.command == "GET" and path == "/health":
-                    return reply(self, 200, {"ok": True})
                 if self.command == "POST" and path == "/api/requests":
-                    return self.create()
-                if len(parts) in (2, 3) and parts[0] == "r":
-                    return self.browser(parts)
-                if len(parts) == 3 and parts[:2] == ["api", "requests"]:
-                    return self.claim(parts[2])
-            return reply(self, 404, {"error": "Not found"})
+                    result = self.create(body)
+                elif len(parts) in (2, 3) and parts[0] == "r":
+                    result = self.browser(parts, body)
+                elif len(parts) == 3 and parts[:2] == ["api", "requests"]:
+                    result = self.claim(parts[2])
+            return reply(self, *result)
 
-        def create(self):
-            body = self.read_json()
+        def create(self, body):
             if (not isinstance(body, dict) or not isinstance(body.get("command"), str) or not isinstance(body.get("target"), str)
                     or not 0 < len(body["command"]) <= 2000 or not 0 < len(body["target"]) <= 100):
-                return reply(self, 400, {"error": "Invalid request"})
+                return 400, {"error": "Invalid request"}
             fields, note = body.get("fields", []), body.get("note", "")
             if not isinstance(note, str) or len(note) > 2000:
-                return reply(self, 400, {"error": "Invalid note (maximum 2000 characters)"})
+                return 400, {"error": "Invalid note (maximum 2000 characters)"}
             if (not isinstance(fields, list) or len(fields) > 16 or not all(valid_field(f) for f in fields)
                     or len({f["name"] for f in fields}) != len(fields)):
-                return reply(self, 400, {"error": "Invalid fields"})
+                return 400, {"error": "Invalid fields"}
             if len(pending) >= MAX_PENDING:
-                return reply(self, 429, {"error": "Too many pending requests"})
+                return 429, {"error": "Too many pending requests"}
             request_id, token = secrets.token_urlsafe(18), secrets.token_urlsafe(32)
             pending[request_id] = {"token": token, "secret": None, "status": "waiting", "expires": time.monotonic() + TTL,
                                    "command": body["command"], "target": body["target"], "fields": fields, "note": note}
-            return reply(self, 201, {"id": request_id, "token": token, "expires_in": TTL, "field_count": len(fields), "supports_notes": True})
+            return 201, {"id": request_id, "token": token, "expires_in": TTL, "field_count": len(fields), "supports_notes": True}
 
-        def browser(self, parts):
+        def browser(self, parts, body):
             item = pending.get(parts[1])
             if not item:
-                return reply(self, 404, {"error": "Request expired or missing"})
+                return 404, {"error": "Request expired or missing"}
             if self.command == "GET" and len(parts) == 2:
-                return reply(self, 200, page(item, parts[1]), "text/html; charset=utf-8")
+                return 200, page(item, parts[1]), "text/html; charset=utf-8"
             if self.command != "POST" or parts[2:] != ["submit"]:
-                return reply(self, 404, {"error": "Not found"})
-            body = self.read_json()
+                return 404, {"error": "Not found"}
             if item["status"] != "waiting" or not isinstance(body, dict) or not isinstance(body.get("secret"), str) or not 0 < len(body["secret"]) <= MAX_SECRET:
-                return reply(self, 400, {"error": "Invalid or already used request"})
+                return 400, {"error": "Invalid or already used request"}
             if item["fields"]:
                 try:
                     values = json.loads(body["secret"])
@@ -293,20 +353,22 @@ def handler_factory(allowed_email=None, host=None):
                             or any(not isinstance(v, str) or not v or "\x00" in v for v in values.values())):
                         raise ValueError()
                 except (ValueError, TypeError):
-                    return reply(self, 400, {"error": "All credential fields are required"})
+                    return 400, {"error": "All credential fields are required"}
             item["secret"], item["status"] = body["secret"], "ready"
-            return reply(self, 200, {"ok": True})
+            return 200, {"ok": True}
 
         def claim(self, request_id):
             item = pending.get(request_id)
-            if not item or not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + item["token"]):
-                return reply(self, 404, {"error": "Request expired or missing"})
+            # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+            supplied = self.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
+            if not item or not secrets.compare_digest(supplied, ("Bearer " + item["token"]).encode()):
+                return 404, {"error": "Request expired or missing"}
             if self.command == "GET":
-                return reply(self, 200, {"status": item["status"]})
+                return 200, {"status": item["status"]}
             if item["status"] != "ready":
-                return reply(self, 409, {"error": "Secret not ready"})
+                return 409, {"error": "Secret not ready"}
             del pending[request_id]
-            return reply(self, 200, {"secret": item["secret"]})
+            return 200, {"secret": item["secret"]}
 
         do_GET = route
         do_POST = route
@@ -340,8 +402,142 @@ def parse_fields(args):
     return fields
 
 
-def request_secret(base, args, command, fields):
-    created = api(base + "/api/requests", "POST", {"command": shlex.join(command), "target": args.env or "standard input",
+def visible(text):
+    """Escape backslashes and characters a page could collapse or hide (newlines, tabs, terminal and bidi controls)."""
+    return "".join("\\\\" if c == "\\" else c if c.isprintable() else "\\x%02x" % ord(c) if ord(c) < 256
+                   else "\\u%04x" % ord(c) if ord(c) < 0x10000 else "\\U%08x" % ord(c) for c in text)
+
+
+def account():
+    """Home directory and login name of the account running keyrelay, not of whoever set the environment."""
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.getuid())
+        return entry.pw_dir, entry.pw_name
+    except (ImportError, KeyError):
+        return os.path.expanduser("~"), os.environ.get("USERNAME", "")
+
+
+def writable(entry):
+    """Whether the running account could put a program in this PATH entry (or create it)."""
+    if not os.path.isabs(entry):
+        return True
+    while not os.path.exists(entry):
+        parent = os.path.dirname(entry)
+        if parent == entry:
+            return False
+        entry = parent
+    if os.name == "nt":
+        return os.access(entry, os.W_OK)
+    info = os.stat(entry)
+    if os.geteuid() == 0:
+        # Root can write anywhere; flag what another account owns or can write.
+        return info.st_uid != 0 or bool(info.st_mode & 0o022)
+    return os.access(entry, os.W_OK) or info.st_uid == os.geteuid()
+
+
+def base_env(name, pass_env=()):
+    """Whether a variable is one the command (and keyrelay's own process) may see."""
+    if name.startswith(LOADER_PREFIXES):
+        return False
+    return (name in BASE_ENV or name.startswith(BASE_PREFIXES) or name in ("PATH", "HOME", "USER", "LOGNAME")
+            or name in pass_env or (os.name == "nt" and name.upper() in WINDOWS_ENV))
+
+
+def python_venv(path):
+    """The Python virtual environment an interpreter started as this path would use: pyvenv.cfg beside it or one up."""
+    for directory in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
+        if os.path.isfile(os.path.join(directory, "pyvenv.cfg")):
+            return directory
+    return None
+
+
+def identity(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def venv_needs_link(executable):
+    """Whether this interpreter finds its venv only from the path the kernel executed, not from argv[0].
+
+    True for macOS framework builds (Homebrew, python.org, the Command Line Tools); Linux and other builds read argv[0].
+    """
+    return sys.platform == "darwin" and ".framework/" in executable
+
+
+def prepare(command, pass_env=(), target=None):
+    """Resolve what will run and build its whole environment, and describe both for the approval page.
+
+    Symlinks are resolved here, once: the command runs from the resolved file and with resolved PATH entries, so
+    retargeting a link while the page is open changes nothing. A Python virtual environment is the exception: the
+    interpreter finds it from the path it was started by, so run() starts it by that path with its directories
+    resolved, after checking that the link and venv directory still match what the page showed. venv is that path,
+    the venv directory, and the directory's identity (both None when there is no venv).
+    """
+    for name in pass_env:
+        # Loader names first: isolate() has already removed them from os.environ, which would read as "not set".
+        if name.startswith(LOADER_PREFIXES) or (target and name == target):
+            raise RuntimeError("--pass-env %s: not allowed" % name)
+        if not name or "=" in name or name not in os.environ:
+            raise RuntimeError("--pass-env %s: not set in this environment" % name)
+    # Unset PATH means each program's own default, which for macOS sh and bash ends in "." (the working directory).
+    search = os.environ.get("PATH", os.defpath)
+    path = os.pathsep.join(os.path.realpath(entry) if os.path.isabs(entry) else entry for entry in search.split(os.pathsep))
+    found = shutil.which(command[0], path=path)
+    if not found:
+        raise RuntimeError("Command not found: " + command[0])
+    shown, cwd = os.path.abspath(found), os.getcwd()
+    executable = os.path.realpath(found)
+    # Directories resolved, last component kept: a venv's bin/python link must stay the path Python starts from.
+    launch = os.path.join(os.path.realpath(os.path.dirname(shown)), os.path.basename(shown))
+    directory = python_venv(launch)
+    venv = (launch, directory, identity(directory)) if directory else (launch, None, None)
+    if directory and venv[2] is None:
+        raise RuntimeError("Cannot read the virtual environment " + directory)
+    home, user = account()
+    env = {name: value for name, value in os.environ.items() if base_env(name) and name not in ("PATH", "HOME", "USER", "LOGNAME")}
+    env.update(PATH=path, HOME=home, USER=user, LOGNAME=user)
+    env.update({name: os.environ[name] for name in pass_env})
+    # Every word is shlex-quoted, so the first bare " # " always starts this context and nothing in it can hide the command.
+    context = ["cwd " + shlex.quote(cwd)]
+    if executable != shown:
+        context.append("runs " + shlex.quote(executable))
+    if directory:
+        # Approving a venv interpreter approves the venv: pyvenv.cfg picks its standard library, and its packages run.
+        context.append("venv " + shlex.quote(directory))
+    context += [shlex.quote(name + "=" + env[name]) for name in ["HOME", *sorted(set(pass_env) - {"HOME"})]]
+    head = shlex.join([shown, *command[1:]]) + "  # " + "; ".join(context)
+    # Every PATH entry the account can write, since the command's helpers (npx's `env node`, git's ssh) are looked
+    # up there too; entries searched before the command's own directory come first, as the likelier substitution.
+    entries = path.split(os.pathsep)
+    own = os.path.dirname(found) if os.sep not in command[0] else None
+    cut = next((i for i, entry in enumerate(entries) if own and os.path.isabs(entry) and os.path.realpath(entry) == os.path.realpath(own)), 0)
+    before = [entry for entry in entries[:cut] if writable(entry)]
+    after = [entry for entry in entries[cut:] if writable(entry)]
+
+    def flags(shown_after):
+        text = ""
+        if before:
+            text += "; PATH writable BEFORE " + shlex.quote(own) + ": " + " ".join(shlex.quote(entry) for entry in before)
+        if after:
+            hidden = len(after) - len(shown_after)
+            text += "; PATH writable " + " ".join([shlex.quote(entry) for entry in shown_after] + (["(+%d more)" % hidden] if hidden else []))
+        return text
+    # Drop later writable entries to fit, but always keep the warning itself; if even that does not fit, refuse.
+    shown_after = list(after)
+    while shown_after and len(visible(head + flags(shown_after))) > 2000:
+        shown_after.pop()
+    description = visible(head + flags(shown_after))
+    if len(description) > 2000:
+        raise RuntimeError("Command, directory, passed environment, and PATH warnings exceed 2000 characters")
+    return shown, executable, env, description, venv
+
+
+def request_secret(base, args, description, fields):
+    created = api(base + "/api/requests", "POST", {"command": description, "target": args.env or "standard input",
                                                    "fields": fields, "note": args.note})
     if (args.note or args.field_help) and not created.get("supports_notes"):
         raise RuntimeError("Broker does not support instructions; update the broker first")
@@ -370,24 +566,39 @@ def run(args):
         base = args.url.rstrip("/")
         if not base.startswith("https://") and not (args.allow_http and base.startswith("http://127.0.0.1:")):
             raise RuntimeError("Broker URL must use HTTPS")
-    else:
+    shown, executable, env, description, venv = prepare(command, args.pass_env, args.env)
+    if not args.url:
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_factory())
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = "http://127.0.0.1:%d" % server.server_port
     try:
-        secret = request_secret(base, args, command, fields)
+        secret = request_secret(base, args, description, fields)
     finally:
         if server:
             server.shutdown()
             server.server_close()
             with lock:
                 pending.clear()
-    env = dict(os.environ, **{args.env: secret}) if args.env else None
+    if args.env:
+        env[args.env] = secret
     # Raising inside subprocess.run makes it kill and reap the command instead of orphaning it.
     previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
         # POSIX encodes the environment with fsencode; use the same bytes for stdin and for redaction.
-        result = subprocess.run(command, input=None if args.env else os.fsencode(secret) + b"\n",
+        # argv[0] is the path the page showed, directories resolved; the file executed is the one it resolved to. A shebang script reached
+        # through a symlink therefore sees the resolved path as $0 (the kernel passes the script path to its
+        # interpreter), so scripts that dispatch on their own name behave as if run by that name.
+        # Python finds a venv from argv[0], or on macOS framework builds from the executed path, so argv[0] is always
+        # the launch path and a venv is started by it. A link or venv directory replaced while the page was open, or
+        # a pyvenv.cfg that appeared since (Python started by argv[0] would honour it unshown), stops the run.
+        launch, directory, pinned = venv
+        program = executable
+        if python_venv(launch) != directory or (directory and (os.path.realpath(launch) != executable
+                                                              or identity(directory) != pinned)):
+            raise RuntimeError(launch + " changed after approval; not run")
+        if directory and venv_needs_link(executable):
+            program = launch
+        result = subprocess.run([launch, *command[1:]], executable=program, input=None if args.env else os.fsencode(secret) + b"\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
@@ -404,11 +615,33 @@ def run(args):
     return 128 - result.returncode if result.returncode < 0 else result.returncode
 
 
+def isolate(pass_env):
+    """Reduce keyrelay's own process to the allowlisted environment before it requests a secret.
+
+    Restarts as `python -I -S` (which ignores PYTHON* variables, the user site directory, and site-packages) when
+    this interpreter was not started that way or saw loader variables. This cannot undo code that the starting
+    interpreter already ran under the caller's control; the npm launcher starts Python isolated to begin with.
+    """
+    clean = {name: value for name, value in os.environ.items() if base_env(name, pass_env)}
+    if os.name == "nt" or (sys.flags.isolated and sys.flags.no_site and not any(name.startswith(LOADER_PREFIXES) for name in os.environ)):
+        os.environ.clear()
+        os.environ.update(clean)
+        return
+    if not sys.executable:
+        raise RuntimeError("Cannot find the Python interpreter to restart keyrelay isolated")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(sys.executable, [sys.executable, "-I", "-S", os.path.abspath(__file__), *sys.argv[1:]], clean)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
-    serve = sub.add_parser("serve", help="Start a broker on localhost for Tailscale Serve")
+    serve = sub.add_parser("serve", help="Start a broker on localhost behind Tailscale Serve or a local reverse proxy")
     serve.add_argument("--email", required=True, help="Only this Tailscale user may use the broker")
+    serve.add_argument("--auth", required=True, choices=("serve", "whois"),
+                       help="Identity source: serve trusts the Tailscale-User-Login header from Tailscale Serve; "
+                            "whois runs `tailscale whois` on X-Real-IP from a reverse proxy on this host")
     serve.add_argument("--host", required=True, help="Exact Host header to accept, such as broker.your-tailnet.ts.net")
     serve.add_argument("--port", type=int, default=8765)
     runner = sub.add_parser("run", help="Request a secret and run a command")
@@ -419,14 +652,23 @@ def main():
     runner.add_argument("--field", action="append", default=[], metavar="NAME=Label", help="Add a labeled credential field; delivers a JSON object through --env or --stdin")
     runner.add_argument("--note", default="", metavar="Instructions", help="Instructions above the form (plain text, maximum 2000 characters; never include secrets)")
     runner.add_argument("--field-help", action="append", default=[], metavar="NAME=Instructions", help="Help below a named --field (plain text, maximum 1000 characters; never include secrets)")
+    runner.add_argument("--pass-env", action="append", default=[], metavar="NAME",
+                        help="Also pass this variable to the command; it is shown on the approval page. The command "
+                             "otherwise gets only PATH, HOME, USER, LOGNAME, LANG, LC_*, TERM, and TZ")
     runner.add_argument("--allow-http", action="store_true", help=argparse.SUPPRESS)
     runner.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.action == "run":
+            isolate(args.pass_env)
         if args.action == "serve":
             if args.port < 1 or args.port > 65535:
                 raise RuntimeError("Invalid port")
-            server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(args.email, args.host))
+            if not args.email.strip():
+                raise RuntimeError("--email must not be empty")
+            if not args.host.strip():
+                raise RuntimeError("--host must not be empty")
+            server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_factory(args.email.strip(), args.host.strip(), args.auth))
             print("Listening on 127.0.0.1:%d for %s" % (args.port, args.host), flush=True)
             server.serve_forever()
             return 0

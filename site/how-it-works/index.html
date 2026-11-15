@@ -39,7 +39,7 @@
 <article class="doc">
   <p class="kicker t-sm">Guide · trust and architecture</p>
   <h1>How Keyrelay works, and what it trusts</h1>
-  <p class="lead t-lg muted">Keyrelay is one standard-library Python file of 444 lines and a small npm launcher. This guide follows a key from your keyboard to the command, names every check on the way, and lists what Keyrelay leaves out of scope.</p>
+  <p class="lead t-lg muted">Keyrelay is one standard-library Python file of under 700 lines and a small npm launcher. This guide follows a key from your keyboard to the command, names every check on the way, and lists what Keyrelay leaves out of scope.</p>
 
   <h2>The path a key takes</h2>
   <ol class="flow">
@@ -56,7 +56,7 @@
   <h3>Who can open the form</h3>
   <ul>
     <li><strong>Local mode:</strong> the broker binds to <code>127.0.0.1</code> on a random port and answers only when the connection comes from <code>127.0.0.1</code> and the <code>Host</code> header is exactly <code>127.0.0.1:port</code>. That blocks DNS-rebinding pages that point another name at your machine.</li>
-    <li><strong>Tailscale mode:</strong> the <code>Host</code> header must match <code>--host</code> exactly, and the <code>Tailscale-User-Login</code> header set by Tailscale Serve must match <code>--email</code>.</li>
+    <li><strong>Tailscale mode:</strong> the <code>Host</code> header must match <code>--host</code> (letter case aside), and the <code>Tailscale-User-Login</code> header set by Tailscale Serve must match <code>--email</code>.</li>
     <li><strong>Both modes:</strong> a form post that carries an <code>Origin</code> from another site is refused.</li>
   </ul>
   <h3>Who can collect the key</h3>
@@ -97,7 +97,7 @@
   <h2>Check it yourself</h2>
   <p>Everything above is in <a href="https://github.com/colefoster/keyrelay/blob/main/keyrelay.py">keyrelay.py</a>. The checks live in <code>handler_factory</code>, the request lifecycle in <code>route</code>, <code>claim</code> and <code>run</code>, and redaction at the end of <code>run</code>. The test suite runs with <code>python3 -m unittest discover -s tests</code>.</p>
 
-  <p class="meta t-sm">Written for Keyrelay 0.1.6 and kept in step with the code by its maintainer, Cole Foster. If the code and this page disagree, the code wins: please <a href="https://github.com/colefoster/keyrelay/issues">open an issue</a>.</p>
+  <p class="meta t-sm">Written for Keyrelay 0.2.0 and kept in step with the code by its maintainer, Cole Foster. If the code and this page disagree, the code wins: please <a href="https://github.com/colefoster/keyrelay/issues">open an issue</a>.</p>
 
   <nav class="next" aria-label="More guides">
     <a href="/api-key-without-chat/"><b>Local handoff</b><span>Give your agent a key without pasting it into chat.</span></a>
@@ -108,7 +108,7 @@
 
 <footer>
   <div class="wrap foot t-sm">
-    <span>Keyrelay v0.1.6 · © 2026 Cole Foster</span>
+    <span>Keyrelay v0.2.0 · © 2026 Cole Foster</span>
     <nav aria-label="Footer">
       <a href="/">Home</a>
       <a href="https://github.com/colefoster/keyrelay">GitHub</a>

@@ -8,6 +8,67 @@ Reference for everything beyond the [README](../README.md) quickstart.
 a newline, to the command's standard input. Use `--stdin` for tools that read the secret from input, such as
 `gh auth login --with-token`.
 
+## The command's environment
+
+The command doesn't inherit the caller's environment. It gets only:
+
+- `PATH`, as set by the caller, with symlinked entries resolved when the page is built, or `/bin:/usr/bin` if
+  unset. The approval page names every PATH directory your account can write, because a program placed there
+  could run instead of the command or one of its helpers (such as the `node` that `npx` starts). Directories
+  searched before the command's own come first.
+- `HOME`, `USER`, and `LOGNAME` for the account running Keyrelay, from the system's account database. The page shows
+  `HOME`.
+- `LANG`, `LC_*`, `TERM`, and `TZ`.
+- The secret, for `--env NAME`.
+
+Everything else is dropped, because too many variables make programs run other code: `HOME` and
+`XDG_CONFIG_HOME` choose startup and config files, `SHELLOPTS` with `PS4` runs commands in bash, and `PERLLIB`,
+`LUA_INIT`, `NODE_OPTIONS`, and `GIT_CONFIG_*` load code or settings. To pass a variable anyway, add
+`--pass-env NAME` (repeatable). The page shows `NAME=value`, so don't pass variables that hold secrets.
+`DYLD_*` and `LD_*` are never passed.
+
+Common cases that need `--pass-env`:
+
+- `SSH_AUTH_SOCK` for `git` over SSH, or other SSH, with keys in an agent.
+- `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` behind a proxy.
+- `TMPDIR` for tools that must use the per-user temporary directory instead of `/tmp`.
+- Tool settings such as `GH_HOST`, `NPM_CONFIG_REGISTRY`, `AWS_PROFILE`, or `KUBECONFIG`.
+
+`gh`, `npm`/`npx`, `node`, `git` over HTTPS, and scripts run by path need nothing extra.
+
+The command runs from the file the page named: a symlinked command runs the target shown after `runs`, resolved
+when the page was built. A script started through a symlink therefore sees the resolved path as `$0`.
+
+Python virtual environments are the exception. A venv's `bin/python` is a symlink to the base interpreter, and
+Python finds the venv from the path it was started by (on macOS framework builds, such as Homebrew's and Apple's,
+the path the kernel ran). Keyrelay starts a venv's interpreter by its venv path, with any symlinked directories in
+that path resolved, and the page adds `venv DIRECTORY`. Approving it approves the venv: its `pyvenv.cfg` and
+installed packages run with the secret. Just before starting any command, Keyrelay refuses if the link no longer
+resolves to the interpreter the page showed, the venv directory was replaced, or a `pyvenv.cfg` appeared beside or
+above a command that had none. It doesn't check what is inside the venv. A change made after that check, until
+Python has read `pyvenv.cfg` at startup, isn't caught; making one needs write access to the command's directory
+or the one above it.
+
+Keyrelay itself runs Python with `-I -S`, which ignores `PYTHON*` variables and the user site directory, keeps only
+the variables above in its own environment, and talks to the broker without any proxy. The npm launcher uses the
+first Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`, not the one on
+`PATH`, and never passes `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `NODE_*`, `DYLD_*`, or `LD_*` to it, even with
+`--pass-env`. Run directly as `python3 keyrelay.py`, Keyrelay restarts itself that way before it requests the secret,
+but it can't undo code that the starting interpreter already ran.
+
+### The approval page is not a sandbox
+
+The page tells you which program receives the secret and with what environment. It doesn't tell you what that
+program does with it. Before you send a secret, consider:
+
+- **Files in the working directory.** Many tools read configuration from it. A `.git/config` can point `git` at
+  another remote or credential helper, and an `.npmrc` can send an npm token to another registry. The page shows the
+  directory, not its files.
+- **Commands that run input.** A bare interpreter or shell (`python3`, `node`, `sh` with no script) given the secret
+  with `--stdin`, or reading other input, can run anything.
+- **The program itself.** Keyrelay checks where it is, not what it is. A writable PATH directory or command file
+  can be changed after you approve.
+
 ## Several credentials: `--field NAME=Label`
 
 ```sh
@@ -59,7 +120,7 @@ broker behind [Tailscale Serve](https://tailscale.com/kb/1312/serve). It must be
 Tailnet.
 
 ```sh
-npx keyrelay serve --email you@example.com --host your-broker.your-tailnet.ts.net
+npx keyrelay serve --email you@example.com --auth serve --host your-broker.your-tailnet.ts.net
 tailscale serve --bg http://127.0.0.1:8765
 ```
 
@@ -69,17 +130,41 @@ Then pass the broker to the runner:
 npx keyrelay run --url https://your-broker.your-tailnet.ts.net --env DEMO_TOKEN -- printenv DEMO_TOKEN
 ```
 
-The broker accepts a request only when `Host` matches `--host` exactly and Tailscale Serve identifies the user as
-`--email`. Keep it bound to localhost so the identity header can only come from Tailscale Serve. **Don't use Tailscale
+The broker accepts a request only when `Host` matches `--host` (ignoring letter case) and Tailscale Serve identifies
+the user as `--email`. `--auth serve` trusts the `Tailscale-User-Login` header, so it is safe only behind Tailscale
+Serve, which replaces any copy a client sends; keep the broker bound to localhost. **Both modes trust every local
+process:** anything on the host can connect over loopback and send its own identity header (`Tailscale-User-Login`
+here, `X-Real-IP` in whois mode), so run the broker only on a machine with no untrusted users or processes. **Don't use Tailscale
 Funnel or a public reverse proxy.** The secret still goes to the command on the machine that runs `keyrelay run`.
 
-To run the broker as a Linux service, edit the email and host in [`keyrelay.service`](../keyrelay.service), then run:
+### Behind your own reverse proxy: `--auth whois`
+
+If a reverse proxy on the same machine terminates HTTPS on its Tailnet address, use whois mode instead:
+
+```sh
+keyrelay serve --email you@example.com --auth whois --host your-broker.example.com
+```
+
+The broker runs `tailscale whois` on the `X-Real-IP` address and accepts only `--email`. It never reads
+`Tailscale-User-Login` in this mode. The proxy must overwrite `X-Real-IP` with the connecting address, send a fixed
+`Host`, and listen only on the Tailnet's IPv4 address: whois mode accepts only addresses in `100.64.0.0/10`, so a
+client that connects over IPv6 is refused. As in serve mode, any local process can connect over loopback and send
+its own `X-Real-IP`.
+
+### Run it as a service
+
+[`keyrelay.service`](../keyrelay.service) is a template with placeholder values. Fill in the email, auth mode, and
+host. **If a `keyrelay` unit already exists**, compare it with `systemctl cat keyrelay` and edit that unit instead;
+copying the template over it replaces a working command line with placeholders. For a first install:
 
 ```sh
 sudo install -D -m 644 keyrelay.py /opt/keyrelay/keyrelay.py
-sudo install -m 644 keyrelay.service /etc/systemd/system/keyrelay.service
+test -e /etc/systemd/system/keyrelay.service || sudo install -m 644 keyrelay.service /etc/systemd/system/keyrelay.service
 sudo systemctl daemon-reload && sudo systemctl enable --now keyrelay.service
 ```
+
+To update the broker later, replace `keyrelay.py`, check the unit's command line against the
+[changelog](../CHANGELOG.md) (0.2.0 requires `--auth`), and restart the service.
 
 ## Alternatives
 

@@ -1,6 +1,6 @@
 {
   "name": "keyrelay",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "description": "Agent says not to paste your API key into chat? Give it a local credential handoff with Keyrelay.",
   "bin": {
     "keyrelay": "bin/keyrelay.cjs"

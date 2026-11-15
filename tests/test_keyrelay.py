@@ -2,8 +2,10 @@ import http.client
 import io
 import json
 import os
+import shlex
 import signal
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -21,7 +23,7 @@ OWNER = "owner@example.com"
 
 def args(**changes):
     values = dict(url="https://" + HOST, env="TOKEN", stdin=False, allow_http=False, command=["tool"],
-                  field=[], field_help=[], note="")
+                  field=[], field_help=[], note="", pass_env=[])
     values.update(changes)
     return Namespace(**values)
 
@@ -155,13 +157,24 @@ class BrokerTest(unittest.TestCase):
 
 
 class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        # Hermetic: the approval text and the child's environment depend on os.environ, so start from a known one.
+        clean = {"PATH": os.pathsep.join(["/usr/bin", "/bin"]), "HOME": tempfile.gettempdir(), "LC_ALL": "C.UTF-8"}
+        environ = patch.dict(os.environ, clean, clear=True)
+        environ.start()
+        self.addCleanup(environ.stop)
+        account = patch.object(keyrelay, "account", lambda: (clean["HOME"], "fake-user"))
+        account.start()
+        self.addCleanup(account.stop)
+
     def run_with_fake_broker(self, run_args, secret="test-secret"):
         output, errors = TextIOWrapper(BytesIO()), TextIOWrapper(BytesIO())
         fields = len(run_args.field)
         responses = [{"id": "request", "token": "claim", "expires_in": 300, "field_count": fields}, {"status": "ready"}, {"secret": secret}]
         previous_sigterm = signal.getsignal(signal.SIGTERM)
-        with patch.object(keyrelay, "api", side_effect=responses), redirect_stdout(output), redirect_stderr(errors):
+        with patch.object(keyrelay, "api", side_effect=responses) as api, redirect_stdout(output), redirect_stderr(errors):
             code = keyrelay.run(run_args)
+        self.request_payload = api.call_args_list[0].args[2]
         self.assertIs(signal.getsignal(signal.SIGTERM), previous_sigterm)
         output.flush()
         errors.flush()
@@ -207,7 +220,7 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(errors, b"[REDACTED] eu\n")
 
     def test_runner_rejects_unsupported_notes_and_invalid_help(self):
-        run_args = args(field=["key=Key"], note="Use the app account", field_help=["key=Settings > Keys"])
+        run_args = args(command=[sys.executable], field=["key=Key"], note="Use the app account", field_help=["key=Settings > Keys"])
         with patch.object(keyrelay, "api", return_value={"field_count": 1}) as api:
             with self.assertRaisesRegex(RuntimeError, "update the broker"):
                 keyrelay.run(run_args)
@@ -219,6 +232,83 @@ class RunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Field help"):
                     keyrelay.run(args(field=["key=Key"], field_help=help_specs))
                 api.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable bits")
+    def test_request_shows_resolved_executable_and_cwd(self):
+        # A planted tool earlier on PATH must appear as its absolute path, not the bare name the agent typed.
+        with tempfile.TemporaryDirectory() as directory:
+            directory = os.path.realpath(directory)
+            tool = os.path.join(directory, "gh")
+            with open(tool, "w") as handle:
+                handle.write("#!/bin/sh\necho planted\n")
+            os.chmod(tool, 0o755)
+            with patch.dict(os.environ, {"PATH": os.pathsep.join([directory, "/usr/bin", "/bin"])}), \
+                    patch.object(keyrelay.subprocess, "run", wraps=keyrelay.subprocess.run) as spawn:
+                code, output, _ = self.run_with_fake_broker(args(command=["--", "gh", "auth", "status"]))
+            self.assertEqual(code, 0)
+            self.assertEqual(output.splitlines()[-1], b"planted")
+            self.assertEqual(spawn.call_args.args[0], [tool, "auth", "status"])
+            self.assertEqual(spawn.call_args.kwargs["executable"], tool)
+            shown = self.request_payload["command"]
+            self.assertTrue(shown.startswith(shlex.quote(tool) + " auth status  # cwd " + shlex.quote(os.getcwd()) + ";"), shown)
+            # Only the writable entry is flagged, not the whole PATH.
+            self.assertTrue(shown.endswith("; PATH writable " + shlex.quote(directory)), shown)
+            self.assertNotIn("/usr/bin", shown)
+
+    def test_unset_path_is_not_an_error(self):
+        with patch.dict(os.environ):
+            del os.environ["PATH"]
+            code, output, errors = self.run_with_fake_broker(self.python("print('ok')"))
+        self.assertEqual((code, output.splitlines()[-1]), (0, b"ok"), errors)
+        self.assertNotIn("PATH writable", self.request_payload["command"])
+
+    def test_passed_variables_cannot_spoof_the_command(self):
+        # An unquoted value such as "x # printenv" would turn the rest of the line into a shell comment.
+        with patch.dict(os.environ, {"FAKE_SETTING": "x  # /usr/bin/printenv"}):
+            code, _, errors = self.run_with_fake_broker(self.python("pass", pass_env=["FAKE_SETTING"]))
+        self.assertEqual(code, 0, errors)
+        shown = self.request_payload["command"]
+        self.assertTrue(shown.startswith(shlex.join([sys.executable, "-c", "pass"]) + "  # cwd "), shown)
+        self.assertIn("; 'FAKE_SETTING=x  # /usr/bin/printenv'", shown)
+
+    def test_runner_rejects_missing_executable(self):
+        with patch.object(keyrelay, "api") as api:
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                keyrelay.run(args(command=["--", "keyrelay-no-such-tool-xyz"]))
+            api.assert_not_called()
+
+    def test_unlisted_variables_never_reach_the_command(self):
+        injected = {"NODE_OPTIONS": "--require /nonexistent/fake.js", "DYLD_INSERT_LIBRARIES": "/nonexistent/fake.dylib",
+                    "BASH_ENV": "/nonexistent/fake.sh", "PYTHONPATH": "/nonexistent/fake-lib", "ENV": "production",
+                    "GIT_CONFIG_PARAMETERS": "'http.extraHeader=Authorization: fake-token'",
+                    "ZDOTDIR": "/nonexistent/fake-zdot", "PYTHONUSERBASE": "/nonexistent/fake-userbase",
+                    "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.sshCommand",
+                    "GIT_CONFIG_VALUE_0": "/nonexistent/fake-ssh fake-token"}
+        echo = "import os; print(sorted(k for k in %r if k in os.environ))" % sorted(injected)
+        with patch.dict(os.environ, injected):
+            code, output, errors = self.run_with_fake_broker(self.python(echo))
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output.splitlines()[-1], b"[]")
+        self.assertNotIn("fake", self.request_payload["command"])
+        # Shown, and then passed, only when asked for by name.
+        with patch.dict(os.environ, injected):
+            code, output, errors = self.run_with_fake_broker(self.python(echo, pass_env=["PYTHONPATH"]))
+        self.assertEqual(output.splitlines()[-1], b"['PYTHONPATH']")
+        self.assertIn("; PYTHONPATH=/nonexistent/fake-lib", self.request_payload["command"])
+
+    def test_control_characters_are_escaped_in_the_approval_text(self):
+        # A newline or bidi override could otherwise push the real command out of view on the page.
+        with patch.dict(os.environ, {"PYTHONPATH": "/nonexistent/a\nb\u202e"}):
+            code, _, errors = self.run_with_fake_broker(self.python("pass\n#\tpass", pass_env=["PYTHONPATH"]))
+        self.assertEqual(code, 0, errors)
+        shown = self.request_payload["command"]
+        self.assertTrue(shown.isprintable(), shown)
+        self.assertIn("pass\\x0a#\\x09pass", shown)
+        self.assertIn("a\\x0ab\\u202e", shown)
+
+    def test_page_preserves_whitespace(self):
+        self.assertIn("white-space:pre-wrap", keyrelay.page(
+            {"status": "waiting", "fields": [], "note": "", "target": "T", "command": "a\nb"}, "id"))
 
     def test_runner_requires_https_broker(self):
         with patch.object(keyrelay, "api") as api:
