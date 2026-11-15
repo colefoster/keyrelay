@@ -287,8 +287,11 @@ class VirtualenvTest(ChildEnvironmentTest.__base__):
     - Retargeting the final link, or replacing the venv directory (rename another one into its place), after the page
       is rendered is refused just before the start, without running anything: the runner re-resolves the link and
       compares the venv directory's identity (device, inode) with what it recorded.
+    - A pyvenv.cfg that appears beside or above a command after the page is rendered is refused too: Python started
+      by argv[0] (Linux, uv and pyenv builds) would otherwise use a venv the page never named.
     - Not pinned: the venv's contents (pyvenv.cfg, site-packages), like any program file the page names, and a swap
-      during the fork and exec right after the check. Both need write access to the venv or its parent directory.
+      of the link or of any directory on its path during the fork and exec right after the check. Both need write
+      access to the venv or a directory above it.
     - Symlinks outside a venv (no pyvenv.cfg beside or one level above) still run their resolved target, unchanged.
     """
 
@@ -305,6 +308,8 @@ class VirtualenvTest(ChildEnvironmentTest.__base__):
             self.skipTest("this Python cannot make a venv with copies")
         made.check_returncode()
         python = os.path.join(venv, "bin", "python")
+        if copies and subprocess.run([python, "-c", "pass"], capture_output=True, timeout=60).returncode:
+            self.skipTest("this Python's copied interpreter cannot run")
         if os.path.islink(python) == copies:
             self.skipTest("this Python cannot make a venv with %s" % ("copies" if copies else "symlinks"))
         site = subprocess.check_output([python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"], text=True,
@@ -407,6 +412,22 @@ class VirtualenvTest(ChildEnvironmentTest.__base__):
             os.rename(venv, venv + "-moved")
             os.rename(os.path.join(os.path.realpath(self.tmp), "evil-venv"), venv)
         self.assertIn("changed after approval", self.run_swapped([python, "-c", "pass"], swap) or "")
+        self.assert_not_leaked()
+
+    def test_pyvenv_cfg_planted_after_render_is_refused(self):
+        # Before the page there is no venv; while it is open a pyvenv.cfg appears beside a plain interpreter link.
+        base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable)
+        links = os.path.join(os.path.realpath(self.tmp), "links")
+        os.makedirs(links)
+        os.symlink(base, os.path.join(links, "python"))
+        _, _, evil_site = self.make_venv("evil-venv", probe=False)
+        self.plant_pth(evil_site)
+        evil_cfg = open(os.path.join(os.path.realpath(self.tmp), "evil-venv", "pyvenv.cfg")).read()
+
+        def plant():
+            write(os.path.join(links, "pyvenv.cfg"), evil_cfg)
+        self.assertIn("changed after approval", self.run_swapped([os.path.join(links, "python"), "-c", "pass"], plant) or "")
+        self.assertNotIn("; venv ", self.shown)
         self.assert_not_leaked()
 
     def test_copied_venv_is_named_on_the_page(self):

@@ -473,8 +473,8 @@ def prepare(command, pass_env=(), target=None):
     Symlinks are resolved here, once: the command runs from the resolved file and with resolved PATH entries, so
     retargeting a link while the page is open changes nothing. A Python virtual environment is the exception: the
     interpreter finds it from the path it was started by, so run() starts it by that path with its directories
-    resolved (venv is that path, the venv directory, and the directory's identity), after checking that both still
-    match what the page showed.
+    resolved, after checking that the link and venv directory still match what the page showed. venv is that path,
+    the venv directory, and the directory's identity (both None when there is no venv).
     """
     for name in pass_env:
         if not name or "=" in name or name not in os.environ:
@@ -492,8 +492,8 @@ def prepare(command, pass_env=(), target=None):
     # Directories resolved, last component kept: a venv's bin/python link must stay the path Python starts from.
     launch = os.path.join(os.path.realpath(os.path.dirname(shown)), os.path.basename(shown))
     directory = python_venv(launch)
-    venv = (launch, directory, identity(directory)) if directory else None
-    if venv and venv[2] is None:
+    venv = (launch, directory, identity(directory)) if directory else (launch, None, None)
+    if directory and venv[2] is None:
         raise RuntimeError("Cannot read the virtual environment " + directory)
     home, user = account()
     env = {name: value for name, value in os.environ.items() if base_env(name) and name not in ("PATH", "HOME", "USER", "LOGNAME")}
@@ -503,7 +503,7 @@ def prepare(command, pass_env=(), target=None):
     context = ["cwd " + shlex.quote(cwd)]
     if executable != shown:
         context.append("runs " + shlex.quote(executable))
-    if venv:
+    if directory:
         # Approving a venv interpreter approves the venv: pyvenv.cfg picks its standard library, and its packages run.
         context.append("venv " + shlex.quote(directory))
     context += [shlex.quote(name + "=" + env[name]) for name in ["HOME", *sorted(set(pass_env) - {"HOME"})]]
@@ -583,20 +583,20 @@ def run(args):
     previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
         # POSIX encodes the environment with fsencode; use the same bytes for stdin and for redaction.
-        # argv[0] is the path the page showed; the file executed is the one it resolved to. A shebang script reached
+        # argv[0] is the path the page showed, directories resolved; the file executed is the one it resolved to. A shebang script reached
         # through a symlink therefore sees the resolved path as $0 (the kernel passes the script path to its
         # interpreter), so scripts that dispatch on their own name behave as if run by that name.
-        argv0, program = shown, executable
-        if venv:
-            # Python finds a venv from argv[0], or on macOS framework builds from the executed path, so start it by
-            # the venv path. A link or venv directory replaced while the page was open must not receive the secret.
-            launch, directory, pinned = venv
-            if os.path.realpath(launch) != executable or identity(directory) != pinned:
-                raise RuntimeError(launch + " changed after approval; not run")
-            argv0 = launch
-            if venv_needs_link(executable):
-                program = launch
-        result = subprocess.run([argv0, *command[1:]], executable=program, input=None if args.env else os.fsencode(secret) + b"\n",
+        # Python finds a venv from argv[0], or on macOS framework builds from the executed path, so argv[0] is always
+        # the launch path and a venv is started by it. A link or venv directory replaced while the page was open, or
+        # a pyvenv.cfg that appeared since (Python started by argv[0] would honour it unshown), stops the run.
+        launch, directory, pinned = venv
+        program = executable
+        if python_venv(launch) != directory or (directory and (os.path.realpath(launch) != executable
+                                                              or identity(directory) != pinned)):
+            raise RuntimeError(launch + " changed after approval; not run")
+        if directory and venv_needs_link(executable):
+            program = launch
+        result = subprocess.run([launch, *command[1:]], executable=program, input=None if args.env else os.fsencode(secret) + b"\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
