@@ -444,20 +444,37 @@ def base_env(name, pass_env=()):
 
 
 def python_venv(path):
-    """The Python virtual environment a link at this path starts, if any: pyvenv.cfg beside it or one level up."""
+    """The Python virtual environment an interpreter started as this path would use: pyvenv.cfg beside it or one up."""
     for directory in (os.path.dirname(path), os.path.dirname(os.path.dirname(path))):
         if os.path.isfile(os.path.join(directory, "pyvenv.cfg")):
             return directory
     return None
 
 
+def identity(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def venv_needs_link(executable):
+    """Whether this interpreter finds its venv only from the path the kernel executed, not from argv[0].
+
+    True for macOS framework builds (Homebrew, python.org, the Command Line Tools); Linux and other builds read argv[0].
+    """
+    return sys.platform == "darwin" and ".framework/" in executable
+
+
 def prepare(command, pass_env=(), target=None):
     """Resolve what will run and build its whole environment, and describe both for the approval page.
 
     Symlinks are resolved here, once: the command runs from the resolved file and with resolved PATH entries, so
-    retargeting a link while the page is open changes nothing. The exception is a link inside a Python virtual
-    environment (returned as venv): the interpreter finds the venv from the path it was started by, so run() starts
-    the link itself after checking that it still resolves to the executable shown here.
+    retargeting a link while the page is open changes nothing. A Python virtual environment is the exception: the
+    interpreter finds it from the path it was started by, so run() starts it by that path with its directories
+    resolved (venv is that path, the venv directory, and the directory's identity), after checking that both still
+    match what the page showed.
     """
     for name in pass_env:
         if not name or "=" in name or name not in os.environ:
@@ -472,7 +489,12 @@ def prepare(command, pass_env=(), target=None):
         raise RuntimeError("Command not found: " + command[0])
     shown, cwd = os.path.abspath(found), os.getcwd()
     executable = os.path.realpath(found)
-    venv = python_venv(shown) if executable != shown else None
+    # Directories resolved, last component kept: a venv's bin/python link must stay the path Python starts from.
+    launch = os.path.join(os.path.realpath(os.path.dirname(shown)), os.path.basename(shown))
+    directory = python_venv(launch)
+    venv = (launch, directory, identity(directory)) if directory else None
+    if venv and venv[2] is None:
+        raise RuntimeError("Cannot read the virtual environment " + directory)
     home, user = account()
     env = {name: value for name, value in os.environ.items() if base_env(name) and name not in ("PATH", "HOME", "USER", "LOGNAME")}
     env.update(PATH=path, HOME=home, USER=user, LOGNAME=user)
@@ -483,7 +505,7 @@ def prepare(command, pass_env=(), target=None):
         context.append("runs " + shlex.quote(executable))
     if venv:
         # Approving a venv interpreter approves the venv: pyvenv.cfg picks its standard library, and its packages run.
-        context.append("venv " + shlex.quote(venv))
+        context.append("venv " + shlex.quote(directory))
     context += [shlex.quote(name + "=" + env[name]) for name in ["HOME", *sorted(set(pass_env) - {"HOME"})]]
     head = shlex.join([shown, *command[1:]]) + "  # " + "; ".join(context)
     # Every PATH entry the account can write, since the command's helpers (npx's `env node`, git's ssh) are looked
@@ -564,14 +586,17 @@ def run(args):
         # argv[0] is the path the page showed; the file executed is the one it resolved to. A shebang script reached
         # through a symlink therefore sees the resolved path as $0 (the kernel passes the script path to its
         # interpreter), so scripts that dispatch on their own name behave as if run by that name.
-        program = executable
+        argv0, program = shown, executable
         if venv:
-            # A venv interpreter (on macOS) reads pyvenv.cfg relative to the path it was executed by, so start the
-            # link. Re-check it first: a link retargeted while the page was open must not receive the secret.
-            if os.path.realpath(shown) != executable:
-                raise RuntimeError(shown + " changed after approval; not run")
-            program = shown
-        result = subprocess.run([shown, *command[1:]], executable=program, input=None if args.env else os.fsencode(secret) + b"\n",
+            # Python finds a venv from argv[0], or on macOS framework builds from the executed path, so start it by
+            # the venv path. A link or venv directory replaced while the page was open must not receive the secret.
+            launch, directory, pinned = venv
+            if os.path.realpath(launch) != executable or identity(directory) != pinned:
+                raise RuntimeError(launch + " changed after approval; not run")
+            argv0 = launch
+            if venv_needs_link(executable):
+                program = launch
+        result = subprocess.run([argv0, *command[1:]], executable=program, input=None if args.env else os.fsencode(secret) + b"\n",
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     finally:
         signal.signal(signal.SIGTERM, previous_sigterm)
