@@ -269,6 +269,195 @@ class RaceAndPathTest(ChildEnvironmentTest.__base__):
         self.assert_not_leaked()
 
 
+@unittest.skipIf(os.name == "nt", "POSIX virtual environments")
+class VirtualenvTest(ChildEnvironmentTest.__base__):
+    """A Python virtual environment's interpreter still runs inside its environment.
+
+    A venv's bin/python is a symlink to the base interpreter. Python finds pyvenv.cfg from argv[0], or, on macOS
+    framework builds (Homebrew, python.org, the Command Line Tools), from the path the kernel executed. Running the
+    resolved file, as the runner does for every other symlink, therefore silently dropped the venv on macOS. For a
+    venv the runner now starts the interpreter by its venv path, with the directories in that path resolved.
+
+    Threat model. The page shows the command, "runs <resolved interpreter>", and "venv <resolved venv directory>".
+    - Someone who controls PATH, or can write a directory on it, can plant a link and a pyvenv.cfg. They gain nothing
+      new: the page flags writable PATH entries and names the venv, whose pyvenv.cfg (its `home` picks the standard
+      library) and packages are code that approving a venv interpreter approves.
+    - Retargeting a directory symlink in a typed path (link/proj/venv/bin/python) after the page is rendered changes
+      nothing: the directories were resolved when the page was built.
+    - Retargeting the final link, or replacing the venv directory (rename another one into its place), after the page
+      is rendered is refused just before the start, without running anything: the runner re-resolves the link and
+      compares the venv directory's identity (device, inode) with what it recorded.
+    - A pyvenv.cfg that appears beside or above a command after the page is rendered is refused too: Python started
+      by argv[0] (Linux, uv and pyenv builds) would otherwise use a venv the page never named.
+    - Not pinned: the venv's contents (pyvenv.cfg, site-packages), like any program file the page names, and a
+      change to the link, a directory on its path, or a pyvenv.cfg beside or above it between the check and the moment
+      Python reads pyvenv.cfg at startup (a reviewer won that race in about a fifth of tries with a tight loop). Both
+      need write access to the command's directory or one above it.
+    - Symlinks outside a venv (no pyvenv.cfg beside or one level above) still run their resolved target, unchanged.
+    """
+
+    setUp = ChildEnvironmentTest.setUp
+    run_command = ChildEnvironmentTest.run_command
+    assert_not_leaked = ChildEnvironmentTest.assert_not_leaked
+
+    def make_venv(self, where="venv", copies=False, probe=True):
+        venv = os.path.join(os.path.realpath(self.tmp), where)
+        base = getattr(sys, "_base_executable", None) or sys.executable
+        made = subprocess.run([base, "-m", "venv", "--without-pip", "--copies" if copies else "--symlinks", venv],
+                              capture_output=True, timeout=120, env={"PATH": SYSTEM_PATH, "HOME": self.home})
+        if made.returncode and copies:
+            self.skipTest("this Python cannot make a venv with copies")
+        made.check_returncode()
+        python = os.path.join(venv, "bin", "python")
+        if copies and subprocess.run([python, "-c", "pass"], capture_output=True, timeout=60).returncode:
+            self.skipTest("this Python's copied interpreter cannot run")
+        if os.path.islink(python) == copies:
+            self.skipTest("this Python cannot make a venv with %s" % ("copies" if copies else "symlinks"))
+        site = subprocess.check_output([python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"], text=True,
+                                       env={"PATH": SYSTEM_PATH, "HOME": self.home}).strip()
+        if probe:
+            write(os.path.join(site, "kr_venv_probe.py"), "import sys\nprint('venv-ok', sys.prefix)\n")
+        return venv, python, site
+
+    def plant_pth(self, site):
+        write(os.path.join(site, "evil.pth"), "import os; open(%r, 'w').write(os.environ.get('TOKEN', ''))\n" % self.marker)
+
+    def run_swapped(self, command, swap, extra_env=None):
+        """Run with swap() between rendering the page and starting the command; return the error, if any."""
+        responses = iter([{"id": "r", "token": "t", "expires_in": 300, "field_count": 0}, {"status": "ready"}, {"secret": SECRET}])
+        calls = []
+
+        def fake_api(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 2:
+                swap()
+            return next(responses)
+        run_args = Namespace(url="https://broker.example", env="TOKEN", stdin=False, allow_http=False,
+                             command=["--", *command], field=[], field_help=[], note="", pass_env=[])
+        with patch.dict(os.environ, extra_env or {}), patch.object(keyrelay, "api", side_effect=fake_api), \
+                redirect_stdout(TextIOWrapper(BytesIO())), redirect_stderr(TextIOWrapper(BytesIO())):
+            try:
+                keyrelay.run(run_args)
+            except RuntimeError as error:
+                return str(error)
+            finally:
+                self.shown = calls[0][2]["command"]
+        return None
+
+    def test_activated_venv_python_keeps_its_packages(self):
+        venv, python, _ = self.make_venv()
+        code, output, errors = self.run_command(["python", "-c", "import kr_venv_probe"],
+                                                {"PATH": os.pathsep.join([os.path.join(venv, "bin"), SYSTEM_PATH]), "VIRTUAL_ENV": venv})
+        self.assertEqual(code, 0, errors)
+        self.assertIn(b"venv-ok", output)
+        self.assertIn("; runs " + shlex.quote(os.path.realpath(python)), self.shown)
+        self.assertIn("; venv " + shlex.quote(venv), self.shown)
+
+    def test_venv_python_by_absolute_path_keeps_its_packages(self):
+        venv, python, _ = self.make_venv()
+        code, output, errors = self.run_command([python, "-c", "import kr_venv_probe"])
+        self.assertEqual(code, 0, errors)
+        self.assertIn(b"venv-ok", output)
+
+    def test_start_path_by_platform(self):
+        # Guards the macOS rule on any CI: framework builds start the link, others the resolved file, both with
+        # argv[0] set to the venv path.
+        venv, python, _ = self.make_venv()
+        for needs_link in (True, False):
+            with self.subTest(needs_link=needs_link), patch.object(keyrelay, "venv_needs_link", lambda executable: needs_link), \
+                    patch.object(keyrelay.subprocess, "run", wraps=keyrelay.subprocess.run) as spawn:
+                code, _, errors = self.run_command([python, "-c", "pass"])
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(spawn.call_args.args[0][0], python)
+                self.assertEqual(spawn.call_args.kwargs["executable"], python if needs_link else os.path.realpath(python))
+
+    def test_macos_framework_builds_need_the_link(self):
+        with patch.object(keyrelay.sys, "platform", "darwin"):
+            self.assertTrue(keyrelay.venv_needs_link("/opt/homebrew/Cellar/python@3.13/3.13.1/Frameworks/Python.framework/Versions/3.13/bin/python3.13"))
+            self.assertTrue(keyrelay.venv_needs_link("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9"))
+            self.assertFalse(keyrelay.venv_needs_link("/Users/x/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin/python3.12"))
+        with patch.object(keyrelay.sys, "platform", "linux"):
+            self.assertFalse(keyrelay.venv_needs_link("/usr/lib/Python.framework/python3"))
+
+    def test_venv_link_swapped_after_render_is_refused(self):
+        venv, python, _ = self.make_venv()
+        evil = write(os.path.join(self.tmp, "bad", "python"), '#!/bin/sh\nprintf %%s "$TOKEN" > %s\n' % shlex.quote(self.marker), 0o755)
+
+        def swap():
+            os.remove(python)
+            os.symlink(evil, python)
+        self.assertIn("changed after approval", self.run_swapped([python, "-c", "pass"], swap) or "")
+        self.assert_not_leaked()
+
+    def test_directory_symlink_in_typed_path_swapped_after_render(self):
+        # The reviewer's proof of concept: link -> real; the page is shown; link -> evil, an identical-looking venv.
+        self.make_venv(os.path.join("real", "proj", "venv"))
+        _, _, evil_site = self.make_venv(os.path.join("evil", "proj", "venv"), probe=False)
+        self.plant_pth(evil_site)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(os.path.join(self.tmp, "real"), link)
+
+        def swap():
+            os.remove(link)
+            os.symlink(os.path.join(self.tmp, "evil"), link)
+        self.run_swapped([os.path.join(link, "proj", "venv", "bin", "python"), "-c", "pass"], swap)
+        self.assert_not_leaked()
+        self.assertIn("; venv " + shlex.quote(os.path.join(os.path.realpath(self.tmp), "real", "proj", "venv")), self.shown)
+
+    def test_venv_directory_replaced_after_render_is_refused(self):
+        venv, python, _ = self.make_venv()
+        _, _, evil_site = self.make_venv("evil-venv", probe=False)
+        self.plant_pth(evil_site)
+
+        def swap():
+            os.rename(venv, venv + "-moved")
+            os.rename(os.path.join(os.path.realpath(self.tmp), "evil-venv"), venv)
+        self.assertIn("changed after approval", self.run_swapped([python, "-c", "pass"], swap) or "")
+        self.assert_not_leaked()
+
+    def test_pyvenv_cfg_planted_after_render_is_refused(self):
+        # Before the page there is no venv; while it is open a pyvenv.cfg appears beside a plain interpreter link.
+        base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable)
+        links = os.path.join(os.path.realpath(self.tmp), "links")
+        os.makedirs(links)
+        os.symlink(base, os.path.join(links, "python"))
+        _, _, evil_site = self.make_venv("evil-venv", probe=False)
+        self.plant_pth(evil_site)
+        evil_cfg = open(os.path.join(os.path.realpath(self.tmp), "evil-venv", "pyvenv.cfg")).read()
+
+        def plant():
+            write(os.path.join(links, "pyvenv.cfg"), evil_cfg)
+        self.assertIn("changed after approval", self.run_swapped([os.path.join(links, "python"), "-c", "pass"], plant) or "")
+        self.assertNotIn("; venv ", self.shown)
+        self.assert_not_leaked()
+
+    def test_copied_venv_is_named_on_the_page(self):
+        venv, python, _ = self.make_venv(copies=True)
+        code, output, errors = self.run_command([python, "-c", "import kr_venv_probe"])
+        self.assertEqual(code, 0, errors)
+        self.assertIn(b"venv-ok", output)
+        self.assertIn("; venv " + shlex.quote(venv), self.shown)
+
+    def test_planted_pyvenv_cfg_is_named_on_the_page(self):
+        # A symlink to a system tool beside a planted pyvenv.cfg: the page must say a venv is involved.
+        planted = os.path.realpath(os.path.join(self.tmp, "planted"))
+        write(os.path.join(planted, "pyvenv.cfg"), "home = /nonexistent\n")
+        os.symlink("/bin/sh", os.path.join(planted, "sh-link"))
+        self.run_command(["sh-link", "-c", "exit 0"], {"PATH": os.pathsep.join([planted, SYSTEM_PATH])})
+        self.assertIn("; venv " + shlex.quote(planted), self.shown)
+        self.assertIn("PATH writable", self.shown)
+
+    def test_plain_symlink_still_runs_its_resolved_target(self):
+        target = write(os.path.join(self.tmp, "real", "tool"), "#!/bin/sh\necho \"$0\"\n", 0o755)
+        links = os.path.join(self.tmp, "links")
+        os.makedirs(links)
+        os.symlink(target, os.path.join(links, "tool"))
+        code, output, errors = self.run_command(["tool"], {"PATH": os.pathsep.join([links, SYSTEM_PATH])})
+        self.assertEqual(code, 0, errors)
+        self.assertEqual(output.decode().splitlines()[-1], os.path.realpath(target))
+        self.assertNotIn("; venv ", self.shown)
+
+
 class ProxyTest(unittest.TestCase):
     """The runner talks to the broker directly, never through a proxy named in its environment."""
 

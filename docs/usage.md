@@ -39,6 +39,16 @@ Common cases that need `--pass-env`:
 The command runs from the file the page named: a symlinked command runs the target shown after `runs`, resolved
 when the page was built. A script started through a symlink therefore sees the resolved path as `$0`.
 
+Python virtual environments are the exception. A venv's `bin/python` is a symlink to the base interpreter, and
+Python finds the venv from the path it was started by (on macOS framework builds, such as Homebrew's and Apple's,
+the path the kernel ran). Keyrelay starts a venv's interpreter by its venv path, with any symlinked directories in
+that path resolved, and the page adds `venv DIRECTORY`. Approving it approves the venv: its `pyvenv.cfg` and
+installed packages run with the secret. Just before starting any command, Keyrelay refuses if the link no longer
+resolves to the interpreter the page showed, the venv directory was replaced, or a `pyvenv.cfg` appeared beside or
+above a command that had none. It doesn't check what is inside the venv. A change made after that check, until
+Python has read `pyvenv.cfg` at startup, isn't caught; making one needs write access to the command's directory
+or the one above it.
+
 Keyrelay itself runs Python with `-I -S`, which ignores `PYTHON*` variables and the user site directory, keeps only
 the variables above in its own environment, and talks to the broker without any proxy. The npm launcher uses the
 first Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`, not the one on
