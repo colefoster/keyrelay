@@ -289,9 +289,10 @@ class VirtualenvTest(ChildEnvironmentTest.__base__):
       compares the venv directory's identity (device, inode) with what it recorded.
     - A pyvenv.cfg that appears beside or above a command after the page is rendered is refused too: Python started
       by argv[0] (Linux, uv and pyenv builds) would otherwise use a venv the page never named.
-    - Not pinned: the venv's contents (pyvenv.cfg, site-packages), like any program file the page names, and a swap
-      of the link or of any directory on its path during the fork and exec right after the check. Both need write
-      access to the venv or a directory above it.
+    - Not pinned: the venv's contents (pyvenv.cfg, site-packages), like any program file the page names, and a
+      change to the link, a directory on its path, or a pyvenv.cfg beside or above it between the check and the moment
+      Python reads pyvenv.cfg at startup (a reviewer won that race in about a fifth of tries with a tight loop). Both
+      need write access to the command's directory or one above it.
     - Symlinks outside a venv (no pyvenv.cfg beside or one level above) still run their resolved target, unchanged.
     """
 
