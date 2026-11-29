@@ -10,11 +10,12 @@ argument-hint: "[PATH ...]"
 Run:
 
 ```sh
-npx -y keyrelay@0.2 audit $ARGUMENTS
+npx -y keyrelay@0.2.0 audit $ARGUMENTS
 ```
 
 With no paths it checks this project's `.claude/settings.json` and `.claude/settings.local.json`,
-`~/.claude/settings.json`, and the saved tool approvals and MCP server entries in `~/.claude.json`. A directory argument is searched for
+`~/.claude/settings.json`, and in `~/.claude.json` the saved tool approvals and each MCP server's `env`,
+`headers` (Authorization, API-key headers), and `args` (`--api-key VALUE`, `-e NAME=VALUE`). A directory argument is searched for
 `.claude/settings*.json`. Values are always masked; exit code 1 means something was found.
 
 For each finding, tell the user the file, the rule path, and whether the file is tracked by git. Recommend, in

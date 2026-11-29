@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import keyrelay_scan  # noqa: E402
-from command_corpus import ORDINARY, leaky, password  # noqa: E402
+from command_corpus import ORDINARY, chars, leaky, password  # noqa: E402
 
 
 class AuditTest(unittest.TestCase):
@@ -124,6 +124,30 @@ class AuditTest(unittest.TestCase):
         paths = sorted(item["path"] for f in json.loads(out)["files"] for item in f["findings"])
         self.assertEqual(paths, ["mcpServers.gh.env.GITHUB_TOKEN", "projects./x.mcpServers.db.env.DB_PASSWORD"])
         self.assertNotIn(token, out)
+
+    def test_mcp_server_headers_and_args_in_claude_json(self):
+        token, pw = chars(40), password()
+        self.write(self.home / ".claude.json", {"mcpServers": {
+            "api": {"type": "http", "url": "https://mcp.example.com/mcp",
+                    "headers": {"Authorization": "Bearer " + token, "X-API-Key": pw, "Accept": "application/json"}},
+            "ref": {"type": "http", "url": "https://mcp.example.com/mcp",
+                    "headers": {"Authorization": "Bearer ${API_TOKEN}", "X-API-Key": "${VENDOR_KEY}",
+                                "X-CSRF-Token": chars(44)}},
+            "cli": {"command": "npx", "args": ["-y", "vendor-mcp", "--api-key", token, "--password=" + pw,
+                                               "--page-token", token, "--token", "${VENDOR_TOKEN}"]},
+            "docker": {"command": "docker", "args": ["run", "-i", "--rm", "-e", "DB_PASSWORD=" + pw, "-e",
+                                                     "GITHUB_TOKEN", "ghcr.io/example/mcp:1"]}}})
+        code, out, _ = self.audit("--json", cwd=self.tmp)
+        self.assertEqual(code, 1)
+        found = {item["path"]: item for f in json.loads(out)["files"] for item in f["findings"]}
+        self.assertEqual(sorted(found), ["mcpServers.api.headers.Authorization", "mcpServers.api.headers.X-API-Key",
+                                         "mcpServers.cli.args[3]", "mcpServers.cli.args[4]", "mcpServers.docker.args[4]"])
+        self.assertEqual(found["mcpServers.cli.args[3]"]["preview"], "--api-key ****(40 chars)")
+        self.assertEqual(found["mcpServers.cli.args[4]"]["preview"], "--password=****(%d chars)" % len(pw))
+        self.assertEqual(found["mcpServers.docker.args[4]"]["preview"], "DB_PASSWORD=****(%d chars)" % len(pw))
+        self.assertEqual(found["mcpServers.api.headers.Authorization"]["rule"], "auth-header")
+        for secret in (token, pw, token[:8], pw[:6]):
+            self.assertNotIn(secret, out)
 
     def test_fifo_deep_json_and_unreadable_directory(self):
         fifo = self.project / ".claude" / "settings.json"

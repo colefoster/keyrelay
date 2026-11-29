@@ -104,7 +104,7 @@ def literal(value, minimum=4, code=True):
     if len(value) < minimum or REFERENCE.search(value) or PLACEHOLDER.match(value) or PLACEHOLDER_WORD.search(value):
         return False
     # base64(user:pass), getToken(), config[key], and process.env.API_KEY are code, not a value.
-    if (code and any(c in value for c in "()[]")) or CODE_REFERENCE.fullmatch(value) or REPEATED.search(value):
+    if (code and (any(c in value for c in "()[]") or CODE_REFERENCE.fullmatch(value))) or REPEATED.search(value):
         return False
     return len(set(value)) > 2
 
@@ -204,7 +204,8 @@ def env_finding(name, value):
     spans = findings(value, "file")
     if spans:
         return spans[0][2]
-    if PASSWORD_NAME.search(name) and literal(value, 6):
+    # An env value is never code, so brackets and parentheses do not excuse it.
+    if PASSWORD_NAME.search(name) and literal(value, 6, code=False):
         return "secret-env"
     if SECRET_NAME.search(name) and (high_entropy(value) or (literal(value, 16) and entropy(value) >= 3.5)):
         return "secret-env"
@@ -226,8 +227,6 @@ def printable(text):
                    for c in (text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")))
 
 
-
-
 def _program(text, spans):
     """The command word of a shell line, or "" when it cannot be told apart from a finding."""
     try:
@@ -237,8 +236,13 @@ def _program(text, spans):
     for word in words:
         if re.match(r"[A-Za-z_]\w*=", word):
             continue
-        return word if os.path.basename(word) in PROGRAMS else ""
+        # Only the basename: a directory part (/opt/<token>/psql) is not checked by any rule.
+        name = os.path.basename(word)
+        return name if name in PROGRAMS else ""
     return ""
+
+
+PREVIEW_MAX = 5
 
 
 def preview(text, spans, wrapper="%s", command=True):
@@ -246,7 +250,9 @@ def preview(text, spans, wrapper="%s", command=True):
     ****(N chars). Nothing else from text is shown, so neither a found value nor a second secret the rules
     missed can appear."""
     program = _program(text, spans) if command else ""
-    parts = [mask_value(text[start:end]) for start, end, _ in spans]
+    parts = [mask_value(text[start:end]) for start, end, _ in spans[:PREVIEW_MAX]]
+    if len(spans) > PREVIEW_MAX:
+        parts.append("(+%d more)" % (len(spans) - PREVIEW_MAX))
     body = (program + " " if program else "") + "... " + " ... ".join(parts) + " ..."
     return printable(wrapper % body)
 
@@ -258,18 +264,82 @@ doppler vault claude env export sudo sh bash zsh echo cat make""".split())
 RULE_TOOL = re.compile(r"^(?P<tool>[A-Za-z_][\w-]*)\((?P<body>.*)\)$", re.S)
 
 
-def secret_paths(node, path=""):
-    """Yield (json_path, text, kind) for every string in a settings document worth scanning, with its kind."""
+# MCP server "headers" that carry a credential, and argv shapes that name one.
+SECRET_HEADER = re.compile(r"(?i)(?:proxy-)?authorization|x-[a-z0-9-]*?(?:api-?key|auth-?token|access-?token|token|secret)|"
+                           r"api-?key|private-token")
+AUTH_SCHEME = re.compile(r"(?i)(?:bearer|basic|token|bot)\s+")
+ARG_FLAG = re.compile(r"--?(?P<name>[A-Za-z][\w-]{0,80})(?:=(?P<value>.+))?", re.S)
+ARG_ENV = re.compile(r"(?P<name>[A-Za-z_]\w{0,80})=(?P<value>.+)", re.S)
+PAGING_FLAG = re.compile(r"(?:^|[_-])(?:next|starting|page|pagination|continuation|continue|change|sequence|idempotency|"
+                         r"client-request|client)[_-]token$", re.I)
+# A flag or variable name is echoed in a preview only when it cannot be a token: letter words and separators.
+SHOWN_NAME = re.compile(r"[a-z]{1,16}(?:-[a-z]{1,16}){0,5}|[A-Z]{1,16}(?:_[A-Z]{1,16}){0,5}")
+
+
+def header_finding(name, value):
+    """Rule name when an MCP server header (Authorization, X-API-Key, ...) holds a literal secret, else None."""
+    if not isinstance(name, str) or not isinstance(value, str):
+        return None
+    spans = findings(value, "file")
+    if spans:
+        return spans[0][2]
+    # A header value is never code; ${VAR} expansion is a reference and passes.
+    value = value.strip()
+    scheme = AUTH_SCHEME.match(value)
+    # X-CSRF-Token and X-XSRF-Token are per-session anti-forgery values, not credentials.
+    if SECRET_HEADER.fullmatch(name.strip()) and not re.search(r"(?i)[cx]srf", name) and literal(value[scheme.end() if scheme else 0:], 8, code=False):
+        return "auth-header" if "authorization" in name.lower() else "api-key-header"
+    return None
+
+
+def arg_contexts(items):
+    """{index: (name, value, form)} for argv elements that are a flag's value (--api-key X, --token=X) or NAME=X.
+    form shows the name around the masked value: "--%s ", "--%s=", or "%s="."""
+    contexts = {}
+    for index, item in enumerate(items):
+        if not isinstance(item, str):
+            continue
+        flag = ARG_FLAG.fullmatch(item)
+        if flag:
+            dashes = item[:flag.start("name")]
+            if flag.group("value") is not None:
+                contexts[index] = (flag.group("name"), flag.group("value"), dashes + "%s=")
+            elif index + 1 < len(items) and isinstance(items[index + 1], str) and not items[index + 1].startswith("-"):
+                contexts[index + 1] = (flag.group("name"), items[index + 1], dashes + "%s ")
+            continue
+        # docker run -e NAME=value: replaces the context the -e before it set.
+        assignment = ARG_ENV.fullmatch(item)
+        if assignment:
+            contexts[index] = (assignment.group("name"), assignment.group("value"), "%s=")
+    return contexts
+
+
+def arg_finding(name, value):
+    """Rule name when an argv value is a literal secret by its flag or variable name, else None."""
+    if PAGING_FLAG.search(name):
+        return None
+    return env_finding(name.replace("-", "_"), value)
+
+
+def secret_paths(node, path="", parent=None):
+    """Yield (json_path, text, context) for every string in a settings document worth scanning. context is None,
+    ("env", name), ("header", name), or ("arg", name, value, form) for an "args" element that holds a flag's
+    value or NAME=value (see arg_contexts)."""
     if isinstance(node, dict):
         for key, value in node.items():
             child = "%s.%s" % (path, key) if path else str(key)
-            if path.endswith("env") and isinstance(value, str):
-                yield child, value, ("env", key)
+            if parent in ("env", "headers") and isinstance(value, str):
+                yield child, value, ("env" if parent == "env" else "header", key)
+            else:
+                yield from secret_paths(value, child, key)
+    elif isinstance(node, list):
+        contexts = arg_contexts(node) if parent == "args" else {}
+        for index, value in enumerate(node):
+            child = "%s[%d]" % (path, index)
+            if index in contexts and isinstance(value, str):
+                yield child, value, ("arg",) + contexts[index]
             else:
                 yield from secret_paths(value, child)
-    elif isinstance(node, list):
-        for index, value in enumerate(node):
-            yield from secret_paths(value, "%s[%d]" % (path, index))
     elif isinstance(node, str):
         yield path, node, None
 
@@ -277,13 +347,24 @@ def secret_paths(node, path=""):
 def scan_settings(document):
     """Findings in a parsed settings document: dicts with path, rule, preview. Never the raw value."""
     results = []
-    for path, text, env in secret_paths(document):
-        if env:
-            rule = env_finding(env[1], text)
+    for path, text, context in secret_paths(document):
+        if context and context[0] in ("env", "header"):
+            name = context[1]
+            rule = (env_finding if context[0] == "env" else header_finding)(name, text)
             if rule:
+                shown = "%s=%s" if context[0] == "env" else "%s: %s"
                 results.append({"path": printable(path), "rule": rule, "count": 1,
-                                "preview": printable("%s=%s" % (env[1], mask_value(text)))})
+                                "preview": printable(shown % (name, mask_value(text)))})
             continue
+        if context and not findings(text, "file"):
+            # An argv value found by its flag or variable name; anything else in it is left to the scan below.
+            name, value, form = context[1:]
+            rule = arg_finding(name, value)
+            if rule:
+                label = form % (name if SHOWN_NAME.fullmatch(name) else "...")
+                results.append({"path": printable(path), "rule": rule, "count": 1,
+                                "preview": printable(label + mask_value(value))})
+                continue
         # A permission rule is Tool(body); a Bash body is a shell command, anything else is plain text.
         m = RULE_TOOL.match(text)
         wrap = "%s", text

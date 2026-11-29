@@ -11,9 +11,9 @@ a file, or a permission rule. Have the user enter it in Keyrelay's one-time brow
 1. Run the command through Keyrelay, reading the credential from a variable:
 
    ```sh
-   npx -y keyrelay@0.2 run --env API_TOKEN -- ./deploy.sh
-   npx -y keyrelay@0.2 run --env PGPASSWORD -- psql -h db.example.com -U app app
-   npx -y keyrelay@0.2 run --env TOKEN -- sh -c 'curl -H "Authorization: Bearer $TOKEN" https://api.example.com/me'
+   npx -y keyrelay@0.2.0 run --env API_TOKEN -- ./deploy.sh
+   npx -y keyrelay@0.2.0 run --env PGPASSWORD -- psql -h db.example.com -U app app
+   npx -y keyrelay@0.2.0 run --env TOKEN -- sh -c 'curl -H "Authorization: Bearer $TOKEN" https://api.example.com/me'
    ```
 
    Use `--stdin` instead of `--env NAME` for tools that read the secret from standard input. For several

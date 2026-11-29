@@ -3,6 +3,7 @@
 import base64
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import keyrelay_scan as scan  # noqa: E402
-from command_corpus import FILE_TEXT, ORDINARY, generated_ordinary, leaky, public_anon_jwt  # noqa: E402
+from command_corpus import FILE_TEXT, ORDINARY, chars, generated_ordinary, leaky, public_anon_jwt  # noqa: E402
 from secret_corpus import CASES  # noqa: E402
 
 GUARD = ROOT / "hooks" / "guard_secrets.py"
@@ -31,7 +32,9 @@ class PrecisionTest(unittest.TestCase):
         commands = ORDINARY + generated_ordinary()
         hits = [command for command in commands if scan.findings(command, "command")]
         self.assertEqual(hits, [], "false positives on ordinary commands")
-        self.assertGreaterEqual(len(commands), 1000)
+        # README: "none of over 1,100 ordinary commands" and "all 30 leaky command shapes".
+        self.assertGreater(len(commands), 1100)
+        self.assertEqual(len(leaky()), 30)
 
     def test_ordinary_file_text_has_no_findings(self):
         for text in FILE_TEXT:
@@ -103,12 +106,36 @@ class RecallTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(scan.findings(command))
 
+    def test_dotted_letter_passwords_are_found_in_commands_and_env(self):
+        # In a shell command or an env value, correct.horse.battery is the password itself, not code.
+        for command in ("PGPASSWORD=correct.horse.battery psql -h db", "mysql -u app -pcorrect.horse.battery app",
+                        "./bin/deploy --token process.env.DEPLOY_TOKEN"):
+            with self.subTest(command=command):
+                self.assertTrue(scan.findings(command))
+        self.assertEqual(scan.env_finding("DB_PASSWORD", "correct.horse.battery"), "secret-env")
+        # In file text it is still read as code.
+        self.assertEqual(scan.findings("const token = process.env.GITHUB_TOKEN;\n", "file"), [])
+
+    def test_env_passwords_with_brackets_are_found(self):
+        for value in ("Pa(ss)[w0]rd", "x(Y)z[1]2Q", "hunter]2(9"):
+            with self.subTest(value=value):
+                self.assertEqual(scan.env_finding("DB_PASSWORD", value), "secret-env")
+                results = scan.scan_settings({"env": {"PGPASSWORD": value}})
+                self.assertEqual([r["rule"] for r in results], ["secret-env"])
+                self.assertNotIn(value, json.dumps(results))
+
     def test_hostile_settings_strings_are_fast(self):
         long_token = "Bash(PGPASSWORD=Abcd1234Zy psql " + "Q" * 1000000 + ")"
         for text in ("Bash(" + "A=b " * 50000 + ")", "Bash(" + "'" * 100000 + ")", "x" * 1000000,
                      "Bash(" + "a=\"" * 30000 + ")", "Bash(" + "-sshpass " * 40000 + ")", long_token):
             began = time.monotonic()
             scan.scan_settings({"a": [text]})
+            self.assertLess(time.monotonic() - began, 4.5)
+        for server in ({"args": ["--password", "Ab1" * 400000]}, {"args": ["-e"] * 200000},
+                       {"headers": {"x-" + "a-" * 400000 + "tokenz": "v" * 10}},
+                       {"headers": {"Authorization": "Bearer " + "Ab1 " * 300000}}):
+            began = time.monotonic()
+            scan.scan_settings({"mcpServers": {"s": server}})
             self.assertLess(time.monotonic() - began, 4.5)
 
     def test_unknown_tool_and_first_word_are_not_echoed(self):
@@ -118,6 +145,27 @@ class RecallTest(unittest.TestCase):
             shown = json.dumps(scan.scan_settings({"a": [text]}))
             self.assertNotIn(token, shown)
             self.assertNotIn(opaque, shown)
+
+    def test_path_prefixed_program_shows_only_its_basename(self):
+        token = "ghp_" + "aB3dQ9" * 6
+        opaque = "Zq8" + "xY4kP2" * 5
+        for text in ("Bash(/opt/%s/psql -h db -W)" % token, "Bash(/opt/%s/psql --password Hunter2xyz9)" % opaque,
+                     "Bash('%s zz/psql' --password Hunter2xyz9)" % opaque):
+            with self.subTest(text=text[:20]):
+                results = scan.scan_settings({"a": [text]})
+                self.assertEqual(len(results), 1)
+                shown = json.dumps(results)
+                self.assertNotIn(token[4:10], shown)
+                self.assertNotIn(opaque[:6], shown)
+                self.assertTrue(results[0]["preview"].startswith("Bash(psql ..."), shown)
+
+    def test_preview_lists_at_most_five_findings(self):
+        command = " ".join("--token %s" % chars(40) for _ in range(8))
+        spans = scan.findings(command)
+        self.assertEqual(len(spans), 8)
+        shown = scan.preview(command, spans)
+        self.assertEqual(shown.count("****"), 5)
+        self.assertIn("(+3 more)", shown)
 
     def test_preview_hides_undetected_text(self):
         command = "PGPASSWORD=Abcd1234Zyx psql 'host=db sslpassword=Hunt3r2 dbname=app'"
@@ -173,6 +221,15 @@ class GuardHookTest(unittest.TestCase):
                 decision = json.loads(out)["hookSpecificOutput"]
                 self.assertEqual(decision["permissionDecision"], "ask")
                 self.assertNotIn(value, out)
+
+    def test_npx_pins_match_the_package_version(self):
+        version = json.loads((ROOT / "package.json").read_text())["version"]
+        for path in (GUARD, ROOT / "skills" / "keyrelay" / "SKILL.md", ROOT / "skills" / "audit" / "SKILL.md"):
+            pins = re.findall(r"npx(?: -y)? keyrelay@(\S+)", path.read_text())
+            with self.subTest(path=path.name):
+                self.assertTrue(pins)
+                self.assertEqual(set(pins), {version})
+                self.assertNotIn("npx keyrelay@", path.read_text())
 
     def test_other_tools_and_events_pass(self):
         _, command, _ = leaky()[0]

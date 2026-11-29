@@ -786,7 +786,8 @@ def main():
     auditor = sub.add_parser("audit", help="Find credentials saved in Claude Code settings and permission rules")
     auditor.add_argument("paths", nargs="*", metavar="PATH",
                          help="Settings files, or directories to search for .claude/settings*.json; default: this "
-                              "project's .claude/, ~/.claude/, and saved approvals and MCP server env in ~/.claude.json")
+                              "project's .claude/, ~/.claude/, and saved approvals and MCP server env, headers, and "
+                              "args in ~/.claude.json")
     auditor.add_argument("--json", action="store_true", help="Print a JSON report")
     args = parser.parse_args()
     try:

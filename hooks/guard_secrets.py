@@ -64,7 +64,7 @@ def decide(payload):
             "the credential in the command line and process list, and approving it with \"don't ask again\" can "
             "save it to .claude/settings.local.json. Do not retry with the value, and do not ask the user to paste it. "
             "Rewrite the command to read the credential from a variable and run it through Keyrelay, for example "
-            "`npx keyrelay@0.2 run --env %s -- sh -c 'COMMAND USING \"$%s\"'`, then show the user the printed link so "
+            "`npx -y keyrelay@0.2.0 run --env %s -- sh -c 'COMMAND USING \"$%s\"'`, then show the user the printed link so "
             "they can enter the credential in the browser form. If the credential was real, tell the user to "
             "rotate it, since it is already in this conversation." % (names, variable, variable))
         decision = "deny"
@@ -72,7 +72,7 @@ def decide(payload):
         reason = (
             "Keyrelay: this %s writes what looks like a literal credential (%s) into %s. Allow it only if the "
             "value is a fake test fixture; otherwise have the file read the credential from an environment "
-            "variable and supply it with `npx keyrelay@0.2 run --env NAME -- COMMAND`."
+            "variable and supply it with `npx -y keyrelay@0.2.0 run --env NAME -- COMMAND`."
             % (tool, names, keyrelay_scan.printable(os.path.basename(str(tool_input.get("file_path") or tool_input.get("notebook_path") or "the file")))[:80]))
         decision = "ask"
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,

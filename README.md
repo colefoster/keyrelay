@@ -39,7 +39,7 @@ Needs Node.js 18+ and Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/pyth
 From a project directory:
 
 ```sh
-npx keyrelay audit            # this project's .claude/, ~/.claude/, and ~/.claude.json
+npx keyrelay audit            # this project's .claude/, ~/.claude/, and ~/.claude.json (approvals, MCP servers)
 npx keyrelay audit ~/code     # .claude/settings*.json in projects under a directory
 ```
 
@@ -92,7 +92,7 @@ URLs, and high-entropy values assigned to secret-named variables. Variable refer
 pass.
 
 It favours precision over recall: a guard that blocks ordinary commands gets uninstalled. In the test suite it
-flags none of 1,107 ordinary commands (git SHAs, UUIDs, base64 fixtures, image digests, npm integrity hashes,
+flags none of over 1,100 ordinary commands (git SHAs, UUIDs, base64 fixtures, image digests, npm integrity hashes,
 `docker run -u user:group`) and catches all 30 leaky command shapes modelled on the reports above. The corpus is
 small and partly hand-written, so treat these numbers as a regression check, not a measured rate.
 
@@ -154,7 +154,8 @@ tracked.
 - **An agent trying to get around the guard.** Splitting, encoding, or reading a secret from a file defeats it.
   It catches accidents, not intent.
 - **Formats it doesn't know.** A short password in an unusual place, or a provider format not on the list, passes.
-  `keyrelay audit` doesn't read git history; use a history scanner for that.
+  `keyrelay audit` doesn't read git history (use a history scanner for that) or a project's `.mcp.json`; pass that
+  file as a path to scan it.
 - **Your other devices on your Tailnet**, in Tailscale mode: any device signed in as you can open a pending link.
 
 Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md](SECURITY.md).

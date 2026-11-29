@@ -1,9 +1,10 @@
 """Invented commands for the PreToolUse guard and `keyrelay audit`. No real credentials.
 
-ORDINARY is what developers and agents run every day; none of it holds a credential, so every match is a false
-positive. LEAKY follows the shapes Apiiro and GitGuardian reported in saved "don't ask again" rules (2026-11):
-database passwords on the command line, sshpass, bearer and API-key headers, connection strings, provider tokens.
-Secret-shaped values are generated at import, so the repository holds no complete credential-shaped literal.
+ORDINARY (hand-written) and generated_ordinary() (hashes, ids, digests, encoded fixtures) are what developers and
+agents run every day; none of it holds a credential, so every match is a false positive. leaky() follows the shapes
+Apiiro and GitGuardian reported in saved "don't ask again" rules (2026-11): database passwords on the command line,
+sshpass, bearer and API-key headers, connection strings, provider tokens. Secret-shaped values are generated when
+the functions run, so the repository holds no complete credential-shaped literal.
 """
 
 import base64
@@ -71,7 +72,7 @@ ORDINARY = [
     "ffmpeg -i in.mov -c:v libx264 -crf 23 out.mp4", "tar -czf backup.tar.gz ./data",
     "find . -name '*.secret' -delete", "env | grep -i proxy", "printenv HOME",
     "curl https://user@example.com/repo.git", "psql -h db -U app -W", "pg_dump -Fc -f out.dump postgres://app@db/app",
-    # Shapes a code review found in an earlier version of the rules.
+    # False positives code reviews found in earlier versions of the rules.
     "docker run -u nobody:nogroup alpine id", "docker exec -u root:wheel app sh", "docker run --user=app:staff img",
     "docker build --secret id=aws,src=$HOME/.aws/credentials .", "docker run --name mysql -p3306:3306 mysql:8",
     "docker run -d --name redis -p 6379:6379 redis", "chown -R www-data:www-data /var/www",

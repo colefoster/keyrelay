@@ -9,7 +9,8 @@ Breaking changes are listed first. See [Upgrading](README.md#upgrading).
 - Keyrelay is now a Claude Code plugin and its own marketplace: `/plugin install keyrelay --marketplace
   colefoster/keyrelay`. It bundles the guard hook, a `keyrelay` skill, and `/keyrelay:audit`.
 - New `keyrelay audit [PATH ...] [--json]` finds credentials saved in Claude Code settings: permission rules
-  (allow, ask, deny), `env` blocks, `apiKeyHelper`, and the saved approvals and MCP server `env` entries in `~/.claude.json`. It prints the file,
+  (allow, ask, deny), `env` blocks, `apiKeyHelper`, and in `~/.claude.json` the saved approvals and each MCP
+  server's `env`, `headers`, and `args` (`--api-key VALUE`, `-e NAME=VALUE`). It prints the file,
   the rule's JSON path, the detection rule, the program name with each value masked, and whether git tracks the file. Exit status is 0 when
   nothing is found, 1 on findings, and 2 when a file can't be read.
 - New `PreToolUse` guard (`hooks/guard_secrets.py`) denies Bash commands that contain a literal credential and asks
