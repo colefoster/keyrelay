@@ -40,12 +40,14 @@ PROVIDERS = (
     ("jwt", _token(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}")),
     ("private-key", re.compile(
         r"-----BEGIN (?P<label>(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY)-----"
-        r"[\s\S]*?(?:-----END (?P=label)-----|\Z)")),
+        r"[\s\S]*?(?:-----END (?P=label)-----|(?=-----BEGIN )|\Z)")),
 )
 
 # Shell contexts where the next word is a credential. Each pattern's "value" group is the secret.
 _Q = r"""(?P<q>['"])?"""
 _V = r"""(?P<value>(?(q)[^\s'"]|[^\s'"`;|&<>])[^\s'"`;|&<>]*)"""
+# Pagination and idempotency tokens (--next-token, --next-page-token, --client-token <uuid>) are not credentials.
+PAGING_WORDS = "next|starting|page|pagination|continuation|continue|change|sequence|idempotency|client-request|client"
 COMMAND = (
     # PGPASSWORD=x psql, MYSQL_PWD=x mysql, SSHPASS=x, REDISCLI_AUTH=x
     ("password-variable", re.compile(r"(?<![\w$])(?:PGPASSWORD|MYSQL_PWD|SSHPASS|REDISCLI_AUTH)=" + _Q + _V)),
@@ -54,7 +56,7 @@ COMMAND = (
     ("mysql-password", re.compile(r"\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[^|;&\n]{0,200}?\s-p" + _Q + _V)),
     ("redis-password", re.compile(r"\bredis-cli\b[^|;&\n]{0,200}?\s-a\s+" + _Q + _V)),
     # Not a bare --secret: docker build --secret id=...,src=... is the safe pattern.
-    ("password-flag", re.compile(r"(?<![\w-])--(?!(?:next|starting|page|pagination|continuation|continue|change|sequence|idempotency|client-request|client)-token(?![\w-]))(?:[a-z]+-)*(?:password|passwd|token|api-key|apikey|client-secret)(?:=|\s+)" + _Q + _V, re.I)),
+    ("password-flag", re.compile(r"(?<![\w-])--(?!(?:[a-z]+-){0,4}(?:" + PAGING_WORDS + r")-token(?![\w-]))(?:[a-z]+-)*(?:password|passwd|token|api-key|apikey|client-secret)(?:=|\s+)" + _Q + _V, re.I)),
     # Only for HTTP clients: docker -u, chown-style user:group pairs elsewhere are not logins.
     ("basic-auth", re.compile(r"(?<![\w:.-])(?:curl|wget|xh|https?)(?=\s)(?:(?!&&)[^|;\n]){0,300}?(?<![\w-])(?:-u\s*|--user(?:=|\s+))" + _Q
                               + r"(?P<user>[^\s:'\"]+):(?P<value>[^\s'\"`;|&<>]+)")),
@@ -228,7 +230,7 @@ def printable(text):
 
 
 def _program(text, spans):
-    """The command word of a shell line, or "" when it cannot be told apart from a finding."""
+    """The basename of a shell line's command word when it is a known program (PROGRAMS), else ""."""
     try:
         words = shlex.split(text[:512])
     except ValueError:
@@ -246,7 +248,7 @@ PREVIEW_MAX = 5
 
 
 def preview(text, spans, wrapper="%s", command=True):
-    """The program name (commands only, and only when it is not part of a finding) and each finding as
+    """The program name (commands only, and only a known program's basename) and each finding as
     ****(N chars). Nothing else from text is shown, so neither a found value nor a second secret the rules
     missed can appear."""
     program = _program(text, spans) if command else ""
@@ -267,11 +269,13 @@ RULE_TOOL = re.compile(r"^(?P<tool>[A-Za-z_][\w-]*)\((?P<body>.*)\)$", re.S)
 # MCP server "headers" that carry a credential, and argv shapes that name one.
 SECRET_HEADER = re.compile(r"(?i)(?:proxy-)?authorization|x-[a-z0-9-]*?(?:api-?key|auth-?token|access-?token|token|secret)|"
                            r"api-?key|private-token")
+EXPANSION = re.compile(r"\$\{|\$\(|\$[A-Za-z_]|%[A-Za-z_]+%|\{\{")
 AUTH_SCHEME = re.compile(r"(?i)(?:bearer|basic|token|bot)\s+")
 ARG_FLAG = re.compile(r"--?(?P<name>[A-Za-z][\w-]{0,80})(?:=(?P<value>.+))?", re.S)
 ARG_ENV = re.compile(r"(?P<name>[A-Za-z_]\w{0,80})=(?P<value>.+)", re.S)
-PAGING_FLAG = re.compile(r"(?:^|[_-])(?:next|starting|page|pagination|continuation|continue|change|sequence|idempotency|"
-                         r"client-request|client)[_-]token$", re.I)
+PAGING_FLAG = re.compile(r"(?:^|[_-])(?:" + PAGING_WORDS + r")[_-]token$", re.I)
+# sh -c, bash -lc, pwsh -Command: the next argument is a shell command, so the command rules apply to it.
+SHELL_FLAGS = ("c", "lc", "ic", "Command")
 # A flag or variable name is echoed in a preview only when it cannot be a token: letter words and separators.
 SHOWN_NAME = re.compile(r"[a-z]{1,16}(?:-[a-z]{1,16}){0,5}|[A-Z]{1,16}(?:_[A-Z]{1,16}){0,5}")
 
@@ -285,6 +289,8 @@ def header_finding(name, value):
         return spans[0][2]
     # A header value is never code; ${VAR} expansion is a reference and passes.
     value = value.strip()
+    if EXPANSION.search(value):
+        return None
     scheme = AUTH_SCHEME.match(value)
     # X-CSRF-Token and X-XSRF-Token are per-session anti-forgery values, not credentials.
     if SECRET_HEADER.fullmatch(name.strip()) and not re.search(r"(?i)[cx]srf", name) and literal(value[scheme.end() if scheme else 0:], 8, code=False):
@@ -307,9 +313,9 @@ def arg_contexts(items):
             elif index + 1 < len(items) and isinstance(items[index + 1], str) and not items[index + 1].startswith("-"):
                 contexts[index + 1] = (flag.group("name"), items[index + 1], dashes + "%s ")
             continue
-        # docker run -e NAME=value: replaces the context the -e before it set.
+        # docker run -e NAME=value: replaces the context the -e before it set, but not a shell -c script's.
         assignment = ARG_ENV.fullmatch(item)
-        if assignment:
+        if assignment and contexts.get(index, ("",))[0] not in SHELL_FLAGS:
             contexts[index] = (assignment.group("name"), assignment.group("value"), "%s=")
     return contexts
 
@@ -372,7 +378,8 @@ def scan_settings(document):
             # Scan the rule's body so the closing parenthesis is not read as part of a value.
             tool = m.group("tool")
             wrap = (tool if tool in RULE_TOOLS else "Tool") + "(%s)", m.group("body")
-        kind = "command" if (m and m.group("tool") == "Bash") or path.endswith(("apiKeyHelper", "command")) else "file"
+        shell = context and context[0] == "arg" and context[1] in SHELL_FLAGS
+        kind = "command" if (m and m.group("tool") == "Bash") or path.endswith(("apiKeyHelper", "command")) or shell else "file"
         spans = findings(wrap[1], kind)
         if spans:
             rules = ", ".join(sorted({rule for _, _, rule in spans}))

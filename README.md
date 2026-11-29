@@ -87,7 +87,9 @@ It looks for known provider formats (AWS, GitHub, GitLab, npm, Anthropic, OpenAI
 Slack, Supabase, Google, Hugging Face, SendGrid, service JWTs, private keys) and for literals in credential
 places: `PGPASSWORD=`, `MYSQL_PWD=`, `mysql -p...`, `sshpass -p`, `redis-cli -a`, `curl -u user:pass`,
 `Authorization:` and API-key headers, `--password`/`--token`/`--api-key` flags, `scheme://user:pass@host`
-URLs, and high-entropy values assigned to secret-named variables. Variable references (`$TOKEN`,
+URLs, and high-entropy values assigned to secret-named variables. The command-line places (`PGPASSWORD=`,
+`mysql -p`, `sshpass -p`, `redis-cli -a`, `curl -u`, password and token flags) are checked in Bash commands only;
+file writes get the provider formats, headers, URLs, and secret-named variables. Variable references (`$TOKEN`,
 `${DB_PASS}`, `$(op read ...)`), placeholders, documentation example keys, hashes, UUIDs, and Supabase anon keys
 pass.
 

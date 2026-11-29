@@ -106,6 +106,28 @@ class RecallTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(scan.findings(command))
 
+    def test_bare_header_does_not_hide_a_later_key(self):
+        body = base64.b64encode(bytes(range(256)) * 3).decode()
+        key = "-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----\n" % "\n".join(
+            body[i:i + 64] for i in range(0, len(body), 64))
+        text = 'grep -q "-----BEGIN OPENSSH PRIVATE KEY-----" f\ncat <<EOF\n' + key + "EOF\n"
+        for kind in ("command", "file"):
+            with self.subTest(kind=kind):
+                self.assertEqual([rule for _, _, rule in scan.findings(text, kind)], ["private-key"])
+
+    def test_mcp_header_expansions_pass_and_shell_args_use_command_rules(self):
+        for value in ("ApiKey ${ES_API_KEY}", "OAuth ${TOKEN}", "Bearer prefix-${TOKEN}", "key-$KEY", "{{token}}"):
+            with self.subTest(value=value):
+                self.assertIsNone(scan.header_finding("Authorization", value))
+        self.assertEqual(scan.header_finding("Authorization", "ApiKey Hunt3r2xyzQ9"), "auth-header")
+        for script in ("mysql -u root -pHunt3r2xyzQ9 db", "PGPASSWORD=Hunt3r2xyzQ9 psql -h db",
+                       "sshpass -p Hunt3r2xyzQ9 ssh host"):
+            with self.subTest(script=script):
+                results = scan.scan_settings({"mcpServers": {"s": {"command": "sh", "args": ["-c", script]}}})
+                self.assertEqual(len(results), 1)
+                self.assertIn("****(12 chars)", results[0]["preview"])
+                self.assertNotIn("Hunt3r", json.dumps(results))
+
     def test_dotted_letter_passwords_are_found_in_commands_and_env(self):
         # In a shell command or an env value, correct.horse.battery is the password itself, not code.
         for command in ("PGPASSWORD=correct.horse.battery psql -h db", "mysql -u app -pcorrect.horse.battery app",
@@ -221,6 +243,11 @@ class GuardHookTest(unittest.TestCase):
                 decision = json.loads(out)["hookSpecificOutput"]
                 self.assertEqual(decision["permissionDecision"], "ask")
                 self.assertNotIn(value, out)
+        token = "ghp_" + chars(36)
+        code, out, _ = guard({"hook_event_name": "PreToolUse", "tool_name": "Write",
+                              "tool_input": {"file_path": "/tmp/%s.txt" % token, "content": "GH_TOKEN=" + token}})
+        self.assertIn("into the file", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertNotIn(token[4:], out)
 
     def test_npx_pins_match_the_package_version(self):
         version = json.loads((ROOT / "package.json").read_text())["version"]

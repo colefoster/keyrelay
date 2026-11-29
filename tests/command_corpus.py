@@ -72,7 +72,7 @@ ORDINARY = [
     "ffmpeg -i in.mov -c:v libx264 -crf 23 out.mp4", "tar -czf backup.tar.gz ./data",
     "find . -name '*.secret' -delete", "env | grep -i proxy", "printenv HOME",
     "curl https://user@example.com/repo.git", "psql -h db -U app -W", "pg_dump -Fc -f out.dump postgres://app@db/app",
-    # False positives code reviews found in earlier versions of the rules.
+    # Pagination tokens, reference schemes, ARNs, ports, user:group pairs, and bare key headers.
     "docker run -u nobody:nogroup alpine id", "docker exec -u root:wheel app sh", "docker run --user=app:staff img",
     "docker build --secret id=aws,src=$HOME/.aws/credentials .", "docker run --name mysql -p3306:3306 mysql:8",
     "docker run -d --name redis -p 6379:6379 redis", "chown -R www-data:www-data /var/www",
@@ -83,6 +83,7 @@ ORDINARY = [
     "PGPASSWORD=op://Private/db/password op run -- psql -h db.example.com",
     "aws secretsmanager get-secret-value --secret-id arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/app/db-a1B2c3",
     "grep -rn -- '-----BEGIN RSA PRIVATE KEY-----' ~/code", "curl --user-agent=Chrome:abcdef https://example.com",
+    "gcloud logging read --next-page-token Qw3rTy9UiOpAsDfGh2 --limit 10",
 ]
 
 FILE_TEXT = [

@@ -18,7 +18,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import keyrelay_scan  # noqa: E402
 
-MAX_INPUT_BYTES = 4 * 1024 * 1024
+# Larger input could outrun the hook's 5 s timeout (about 2.5 s per MB worst case), which lets the call through
+# anyway; past this size the guard passes it at once.
+MAX_INPUT_BYTES = 1024 * 1024
 VARIABLE = re.compile(r"(?<![\w$])(PGPASSWORD|MYSQL_PWD|SSHPASS|REDISCLI_AUTH)=")
 HINT = {
     "sshpass": "SSHPASS",
@@ -69,11 +71,14 @@ def decide(payload):
             "rotate it, since it is already in this conversation." % (names, variable, variable))
         decision = "deny"
     else:
+        target = os.path.basename(str(tool_input.get("file_path") or tool_input.get("notebook_path") or "the file"))
+        # A file name can hold a token too; then it is not repeated.
+        target = "the file" if keyrelay_scan.findings(target, "file") else keyrelay_scan.printable(target)[:80]
         reason = (
             "Keyrelay: this %s writes what looks like a literal credential (%s) into %s. Allow it only if the "
             "value is a fake test fixture; otherwise have the file read the credential from an environment "
             "variable and supply it with `npx -y keyrelay@0.2.0 run --env NAME -- COMMAND`."
-            % (tool, names, keyrelay_scan.printable(os.path.basename(str(tool_input.get("file_path") or tool_input.get("notebook_path") or "the file")))[:80]))
+            % (tool, names, target))
         decision = "ask"
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decision,
                                    "permissionDecisionReason": reason}}
