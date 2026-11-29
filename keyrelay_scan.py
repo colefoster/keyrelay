@@ -206,6 +206,9 @@ def env_finding(name, value):
     spans = findings(value, "file")
     if spans:
         return spans[0][2]
+    # "Bearer ${GITHUB_TOKEN}" and "key-${KEY}" are filled in later, not literals.
+    if EXPANSION.search(value):
+        return None
     # An env value is never code, so brackets and parentheses do not excuse it.
     if PASSWORD_NAME.search(name) and literal(value, 6, code=False):
         return "secret-env"

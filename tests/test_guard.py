@@ -145,6 +145,9 @@ class RecallTest(unittest.TestCase):
                 results = scan.scan_settings({"env": {"PGPASSWORD": value}})
                 self.assertEqual([r["rule"] for r in results], ["secret-env"])
                 self.assertNotIn(value, json.dumps(results))
+        # Expansions are filled in later, so they are not literals.
+        for name, value in (("AUTH_TOKEN", "Bearer ${GITHUB_TOKEN}"), ("DB_PASSWORD", "pw-${ENV}-secret")):
+            self.assertIsNone(scan.env_finding(name, value))
 
     def test_hostile_settings_strings_are_fast(self):
         long_token = "Bash(PGPASSWORD=Abcd1234Zy psql " + "Q" * 1000000 + ")"
@@ -244,10 +247,12 @@ class GuardHookTest(unittest.TestCase):
                 self.assertEqual(decision["permissionDecision"], "ask")
                 self.assertNotIn(value, out)
         token = "ghp_" + chars(36)
-        code, out, _ = guard({"hook_event_name": "PreToolUse", "tool_name": "Write",
-                              "tool_input": {"file_path": "/tmp/%s.txt" % token, "content": "GH_TOKEN=" + token}})
-        self.assertIn("into the file", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
-        self.assertNotIn(token[4:], out)
+        for name in ("/tmp/%s.txt", "/tmp/backup-%s.txt", "/tmp/key_%s"):
+            with self.subTest(name=name):
+                code, out, _ = guard({"hook_event_name": "PreToolUse", "tool_name": "Write",
+                                      "tool_input": {"file_path": name % token, "content": "GH_TOKEN=" + token}})
+                self.assertIn("into the file", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertNotIn(token[10:16], out)
 
     def test_npx_pins_match_the_package_version(self):
         version = json.loads((ROOT / "package.json").read_text())["version"]

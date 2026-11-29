@@ -72,8 +72,9 @@ def decide(payload):
         decision = "deny"
     else:
         target = os.path.basename(str(tool_input.get("file_path") or tool_input.get("notebook_path") or "the file"))
-        # A file name can hold a token too; then it is not repeated.
-        target = "the file" if keyrelay_scan.findings(target, "file") else keyrelay_scan.printable(target)[:80]
+        # A file name can hold a token too, even glued to a prefix (backup-ghp_...); then it is not repeated.
+        hidden = keyrelay_scan.findings(target, "file") or re.search(r"[A-Za-z0-9]{20}", target)
+        target = "the file" if hidden else keyrelay_scan.printable(target)[:80]
         reason = (
             "Keyrelay: this %s writes what looks like a literal credential (%s) into %s. Allow it only if the "
             "value is a fake test fixture; otherwise have the file read the credential from an environment "
