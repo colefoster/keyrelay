@@ -1,0 +1,28 @@
+{
+  "name": "keyrelay",
+  "displayName": "Keyrelay",
+  "version": "0.2.0",
+  "description": "Keeps credentials out of the chat and out of saved permission rules: blocks Bash commands that hold a literal secret, audits settings files for saved ones, and hands secrets to commands through a one-time local browser form.",
+  "author": {
+    "name": "Cole Foster",
+    "url": "https://github.com/colefoster"
+  },
+  "homepage": "https://keyrelay.colefoster.ca",
+  "repository": "https://github.com/colefoster/keyrelay",
+  "documentationUrl": "https://github.com/colefoster/keyrelay#readme",
+  "supportUrl": "https://github.com/colefoster/keyrelay/issues",
+  "license": "MIT",
+  "keywords": [
+    "secrets",
+    "credentials",
+    "security",
+    "hooks",
+    "permissions"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "network": {
+    "hosts": [
+      "registry.npmjs.org"
+    ]
+  }
+}

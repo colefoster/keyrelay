@@ -49,6 +49,10 @@ CASES = [
 for key_type in ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "DSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY"):
     value = "-----BEGIN " + key_type + "-----\n" + invented(80) + "\n-----END " + key_type + "-----"
     CASES.append(positive("pem-" + key_type, value, "pem-private-key"))
+# Real OpenSSH keys start with the same header and hold runs like AAAAAAAA; a "repeated characters" rule must not skip them.
+OPENSSH_BODY = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n" + invented(70)
+CASES.append(positive("pem-openssh-header", "-----BEGIN OPENSSH PRIVATE KEY-----\n" + OPENSSH_BODY
+                      + "\n-----END OPENSSH PRIVATE KEY-----", "pem-private-key"))
 CASES.append(positive("pem-truncated", "-----BEGIN PRIVATE KEY-----\n" + invented(80), "pem-private-key"))
 
 NEGATIVES = [

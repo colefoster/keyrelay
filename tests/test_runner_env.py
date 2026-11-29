@@ -188,6 +188,19 @@ class ChildEnvironmentTest(unittest.TestCase):
                     self.assertLessEqual(len(description), 2000)
                     self.assertIn("; PATH writable ", description)
 
+    def test_many_writable_entries_before_the_command_are_elided_not_refused(self):
+        # npx puts a node_modules/.bin per parent directory ahead of the system PATH; a deep cwd used to refuse.
+        deep = os.path.realpath(os.path.join(self.tmp, *("d%02d-%s" % (i, "y" * 20) for i in range(12))))
+        early = [os.path.join(deep, *[".."] * i, "node_modules", ".bin") for i in range(12)]
+        early = [os.path.realpath(entry) for entry in early]
+        for entry in early:
+            os.makedirs(entry, exist_ok=True)
+        with patch.dict(os.environ, {"PATH": os.pathsep.join([*early, SYSTEM_PATH])}):
+            description = keyrelay.prepare(["true"])[3]
+        self.assertLessEqual(len(description), 2000)
+        self.assertIn("; PATH writable BEFORE ", description)
+        self.assertRegex(description, r"\(\+\d+ more\)")
+
     def test_symlinked_executable_shows_its_target(self):
         target = write(os.path.join(self.tmp, "real", "tool"), "#!/bin/sh\nexit 0\n", 0o755)
         link_dir = os.path.join(self.tmp, "links")

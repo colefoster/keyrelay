@@ -10,6 +10,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -518,19 +519,26 @@ def prepare(command, pass_env=(), target=None):
     before = [entry for entry in entries[:cut] if writable(entry)]
     after = [entry for entry in entries[cut:] if writable(entry)]
 
-    def flags(shown_after):
+    def listed(entries, shown):
+        hidden = len(entries) - len(shown)
+        return " ".join([shlex.quote(entry) for entry in shown] + (["(+%d more)" % hidden] if hidden else []))
+
+    def flags(shown_before, shown_after):
         text = ""
         if before:
-            text += "; PATH writable BEFORE " + shlex.quote(own) + ": " + " ".join(shlex.quote(entry) for entry in before)
+            text += "; PATH writable BEFORE " + shlex.quote(own) + ": " + listed(before, shown_before)
         if after:
-            hidden = len(after) - len(shown_after)
-            text += "; PATH writable " + " ".join([shlex.quote(entry) for entry in shown_after] + (["(+%d more)" % hidden] if hidden else []))
+            text += "; PATH writable " + listed(after, shown_after)
         return text
-    # Drop later writable entries to fit, but always keep the warning itself; if even that does not fit, refuse.
-    shown_after = list(after)
-    while shown_after and len(visible(head + flags(shown_after))) > 2000:
+    # Drop later writable entries to fit, then earlier ones (npx adds a node_modules/.bin per parent directory, so a
+    # deep working directory alone can fill the page), but always keep both warnings and their counts. If even that
+    # does not fit, refuse.
+    shown_before, shown_after = list(before), list(after)
+    while shown_after and len(visible(head + flags(shown_before, shown_after))) > 2000:
         shown_after.pop()
-    description = visible(head + flags(shown_after))
+    while shown_before and len(visible(head + flags(shown_before, shown_after))) > 2000:
+        shown_before.pop()
+    description = visible(head + flags(shown_before, shown_after))
     if len(description) > 2000:
         raise RuntimeError("Command, directory, passed environment, and PATH warnings exceed 2000 characters")
     return shown, executable, env, description, venv
@@ -615,6 +623,124 @@ def run(args):
     return 128 - result.returncode if result.returncode < 0 else result.returncode
 
 
+AUDIT_MAX_BYTES = 8 * 1024 * 1024
+AUDIT_SKIP = {".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", "Library", ".Trash"}
+
+
+def audit_targets(paths, errors):
+    """Settings files to scan: the named files, or .claude/settings*.json under the named directories.
+
+    The walk skips other hidden directories, AUDIT_SKIP, symlinked directories, and anything 8 levels down.
+    Directories it cannot read are added to errors.
+    """
+    if not paths:
+        home = os.path.expanduser("~")
+        names = [os.path.join(os.getcwd(), ".claude", name) for name in ("settings.json", "settings.local.json")]
+        names += [os.path.join(home, ".claude", name) for name in ("settings.json", "settings.local.json")]
+        names.append(os.path.join(home, ".claude.json"))
+        return [name for i, name in enumerate(names) if os.path.isfile(name) and name not in names[:i]]
+    found = []
+    for path in paths:
+        if not os.path.isdir(path):
+            found.append(path)  # a missing path is reported as unreadable
+            continue
+        base_depth = os.path.abspath(path).rstrip(os.sep).count(os.sep)
+        walk_error = lambda exc: errors.append({"file": getattr(exc, "filename", None) or path,  # noqa: E731
+                                                "error": "unreadable directory (%s)" % type(exc).__name__})
+        for directory, subdirs, files in os.walk(path, onerror=walk_error):
+            subdirs[:] = sorted(d for d in subdirs if d not in AUDIT_SKIP and (not d.startswith(".") or d == ".claude"))
+            if os.path.abspath(directory).count(os.sep) - base_depth >= 8:
+                subdirs[:] = []
+            if os.path.basename(directory) == ".claude":
+                found += [os.path.join(directory, name) for name in sorted(files)
+                          if name.startswith("settings") and name.endswith(".json")]
+    return found
+
+
+def git_tracked(path):
+    """True when git tracks this file (so it can reach a remote), False when not, None when unknown."""
+    real = os.path.realpath(path)
+    try:
+        # core.fsmonitor in a scanned repo's .git/config would otherwise run a program of that repo's choosing.
+        result = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", os.path.dirname(real),
+                                 "ls-files", "--error-unmatch", "--", os.path.basename(real)], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return True
+    return False if b"did not match" in result.stderr else None
+
+
+def read_settings(path):
+    """Parsed JSON of a regular settings file; raises ValueError with a short reason the output can show."""
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        raise ValueError("unreadable (%s)" % type(exc).__name__)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("not a regular file")
+    if info.st_size > AUDIT_MAX_BYTES:
+        raise ValueError("larger than 8 MB")
+    try:
+        with open(path, encoding="utf-8-sig") as handle:
+            return json.load(handle)
+    except (OSError, ValueError, RecursionError) as exc:
+        # json errors quote a position, not the content; still keep only the class name.
+        raise ValueError("unreadable or not JSON (%s)" % type(exc).__name__)
+
+
+def audit(args):
+    """Report literal credentials saved in Claude Code settings and permission rules. Values are always masked."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import keyrelay_scan
+    show = keyrelay_scan.printable
+    reports, errors = [], []
+    for path in audit_targets(args.paths, errors):
+        try:
+            document = read_settings(path)
+            if os.path.basename(path) == ".claude.json" and isinstance(document, dict):
+                # The user-level state file: scan saved tool approvals and MCP server entries, not the rest of its state.
+                projects = document.get("projects") if isinstance(document.get("projects"), dict) else {}
+                document = {"mcpServers": document.get("mcpServers", {}),
+                            "projects": {name: {"allowedTools": item.get("allowedTools", []), "mcpServers": item.get("mcpServers", {})}
+                                         for name, item in projects.items() if isinstance(item, dict)}}
+            found = keyrelay_scan.scan_settings(document)
+        except ValueError as exc:
+            errors.append({"file": path, "error": str(exc)})
+            continue
+        except RecursionError:
+            errors.append({"file": path, "error": "nested too deeply to scan"})
+            continue
+        reports.append({"file": path, "tracked_by_git": git_tracked(path) if found else None, "findings": found})
+    for item in reports + errors:
+        item["file"] = show(item["file"])
+    total = sum(item["count"] for report in reports for item in report["findings"])
+    if args.json:
+        print(json.dumps({"scanned": len(reports), "findings": total, "files": [r for r in reports if r["findings"]],
+                          "errors": errors}, indent=2, ensure_ascii=True))
+    else:
+        for report in reports:
+            if not report["findings"]:
+                continue
+            tracked = {True: "  TRACKED BY GIT", False: "", None: ""}[report["tracked_by_git"]]
+            print(report["file"] + tracked)
+            for item in report["findings"]:
+                print("  %s  %s\n    %s" % (item["path"], item["rule"], item["preview"]))
+        for error in errors:
+            print("%s: %s" % (error["file"], error["error"]), file=sys.stderr)
+        if total:
+            files = sum(1 for r in reports if r["findings"])
+            print("\n%d possible credential%s in %d file%s. Rotate each one, delete the rule or value, and supply it "
+                  "with `keyrelay run --env NAME -- COMMAND` instead." % (total, "" if total == 1 else "s", files,
+                                                                          "" if files == 1 else "s"))
+        elif errors:
+            print("No saved credentials found in %d readable settings file%s; %d path%s could not be checked."
+                  % (len(reports), "" if len(reports) == 1 else "s", len(errors), "" if len(errors) == 1 else "s"))
+        else:
+            print("No saved credentials found in %d settings file%s." % (len(reports), "" if len(reports) == 1 else "s"))
+    return 1 if total else 2 if errors else 0
+
+
 def isolate(pass_env):
     """Reduce keyrelay's own process to the allowlisted environment before it requests a secret.
 
@@ -657,10 +783,17 @@ def main():
                              "otherwise gets only PATH, HOME, USER, LOGNAME, LANG, LC_*, TERM, and TZ")
     runner.add_argument("--allow-http", action="store_true", help=argparse.SUPPRESS)
     runner.add_argument("command", nargs=argparse.REMAINDER)
+    auditor = sub.add_parser("audit", help="Find credentials saved in Claude Code settings and permission rules")
+    auditor.add_argument("paths", nargs="*", metavar="PATH",
+                         help="Settings files, or directories to search for .claude/settings*.json; default: this "
+                              "project's .claude/, ~/.claude/, and saved approvals and MCP server env in ~/.claude.json")
+    auditor.add_argument("--json", action="store_true", help="Print a JSON report")
     args = parser.parse_args()
     try:
         if args.action == "run":
             isolate(args.pass_env)
+        if args.action == "audit":
+            return audit(args)
         if args.action == "serve":
             if args.port < 1 or args.port > 65535:
                 raise RuntimeError("Invalid port")

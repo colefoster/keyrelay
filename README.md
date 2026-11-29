@@ -1,55 +1,146 @@
 # Keyrelay
 
-**Give your agent the key, keep it out of the chat.**
+**Keyrelay keeps credentials out of your coding agent's chat, commands, and saved permission rules.**
 
-Keyrelay prints a single-use link. You open it, check the command, and type the key. It goes straight to that one
-command and never into the conversation.
+The agent runs a command through Keyrelay. You get a one-time local link, check the command, and type the key
+there. Only that command receives it. As a Claude Code plugin, Keyrelay also blocks Bash commands that contain a
+literal secret and finds the secrets that "don't ask again" has already saved.
 
-[Product page](https://keyrelay.colefoster.ca) · [Usage](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md) · [Security](#security)
+[Product page](https://keyrelay.colefoster.ca) · [Usage](docs/usage.md) · [Security](#security) ·
+[Changelog](CHANGELOG.md)
 
-![Keyrelay demo: an agent requests a key, you enter it in the browser](https://raw.githubusercontent.com/colefoster/keyrelay/main/docs/keyrelay-demo.gif)
+![Keyrelay audit finds two saved credentials, the guard blocks a command with a literal password, and keyrelay run hands the password to the command instead](docs/keyrelay-guard-demo.gif)
 
-## Quickstart
+## Why
 
-Needs Node.js 18+ and Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`
-(the npm launcher doesn't use the Python on `PATH`). Try it with a made-up value:
+When you approve a command with "Yes, and don't ask again", Claude Code saves the whole command as an allow rule
+in `.claude/settings.local.json`. If the command contained a password or token, so does the rule. In November
+2026 [Apiiro found](https://apiiro.com/blog/coding-agents-leaking-secrets-github-dont-ask-again) 1,122 public
+GitHub settings files holding real secrets. Database passwords (`PGPASSWORD=...`, `mysql -p...`) were the most
+common, followed by Supabase keys and tokens in `curl` headers. The
+[Hacker News thread](https://news.ycombinator.com/item?id=50407882) asked for deterministic rules over model
+judgement, and for secrets passed by reference instead of by value.
+
+Claude Code has since stopped saving new rules that look like they hold a secret
+([changelog](https://code.claude.com/docs/en/changelog)). Rules saved before that are still on disk, and the
+secret still gets typed into the conversation and run. Keyrelay adds three pieces:
+
+- `keyrelay audit` finds credentials already saved in settings files and shows them masked.
+- The plugin's guard stops a command with a literal secret before it runs or can be approved.
+- `keyrelay run` gives the agent a way to use the secret without ever seeing it.
+
+## Quickstart (60 seconds)
+
+Needs Node.js 18+ and Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or
+`/usr/local/bin/python3` (the npm launcher doesn't use the Python on `PATH`).
+
+### 1. Check what's already saved
+
+From a project directory:
+
+```sh
+npx keyrelay audit            # this project's .claude/, ~/.claude/, and ~/.claude.json
+npx keyrelay audit ~/code     # .claude/settings*.json in projects under a directory
+```
+
+The directory search skips other hidden folders, `node_modules`, `venv` and `.venv`, symlinked folders, and
+anything more than 8 levels down.
+
+Each finding shows only the program name and the masked value (`Bash(psql ... ****(12 chars) ...)`), never the
+rest of the command. Exit status is 1 when something is found, so it works in CI
+and pre-commit. Add `--json` for a machine-readable report. If it finds anything, rotate that credential first:
+it has been on disk in plain text, and on GitHub if the file was pushed.
+
+### 2. Hand a secret to a command
+
+Try it with a made-up value:
 
 ```sh
 npx keyrelay run --env DEMO_TOKEN -- printenv DEMO_TOKEN
 ```
 
-Open the printed link, enter anything, and select **Send once**. `printenv` prints the value, and you see
-`[REDACTED]`. Afterwards `$DEMO_TOKEN` isn't set in your shell: only that one command got it.
+Open the printed link, enter anything, and select **Send once**. `printenv` prints the value and you see
+`[REDACTED]`. `$DEMO_TOKEN` is never set in your shell; only that one command got it.
 
-`keyrelay run --env NAME` asks you for the secret, then `-- your command` runs with it as `$NAME`.
-Use `--stdin` instead for tools that read the secret from standard input.
-The command runs with a minimal environment: `PATH`, your account's `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
-`TERM`, `TZ`, and the secret. The approval page shows its resolved path, working directory, `HOME`, every PATH
-directory your account can write, and any variable added with `--pass-env NAME`
-([details](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md#the-commands-environment)).
+### 3. Install the Claude Code plugin
 
-## Use with a coding agent
+On Claude Code 2.1.275 or later:
+
+```
+/plugin install keyrelay --marketplace colefoster/keyrelay
+```
+
+On older versions, run `/plugin marketplace add colefoster/keyrelay`, then `/plugin install keyrelay@keyrelay`.
+The plugin adds the guard hook, a `keyrelay` skill that tells Claude to use `keyrelay run` for credentials, and
+`/keyrelay:audit`.
+
+## The guard
+
+The plugin's `PreToolUse` hook reads each Bash command and each file write or edit before it happens.
+
+- A Bash command with a literal secret is denied. Claude is told to rerun it through `keyrelay run` and to have
+  you enter the value in the form. A denied command never runs and never reaches the approval prompt.
+- A file write or edit with a literal secret goes to you to approve. Test fixtures and `.env` templates are sometimes
+  meant to hold a value, so the guard asks instead of refusing.
+
+It looks for known provider formats (AWS, GitHub, GitLab, npm, Anthropic, OpenAI, OpenRouter, Stripe live keys,
+Slack, Supabase, Google, Hugging Face, SendGrid, service JWTs, private keys) and for literals in credential
+places: `PGPASSWORD=`, `MYSQL_PWD=`, `mysql -p...`, `sshpass -p`, `redis-cli -a`, `curl -u user:pass`,
+`Authorization:` and API-key headers, `--password`/`--token`/`--api-key` flags, `scheme://user:pass@host`
+URLs, and high-entropy values assigned to secret-named variables. Variable references (`$TOKEN`,
+`${DB_PASS}`, `$(op read ...)`), placeholders, documentation example keys, hashes, UUIDs, and Supabase anon keys
+pass.
+
+It favours precision over recall: a guard that blocks ordinary commands gets uninstalled. In the test suite it
+flags none of 1,107 ordinary commands (git SHAs, UUIDs, base64 fixtures, image digests, npm integrity hashes,
+`docker run -u user:group`) and catches all 30 leaky command shapes modelled on the reports above. The corpus is
+small and partly hand-written, so treat these numbers as a regression check, not a measured rate.
+
+The reason Claude sees names the rule, never the value. If the guard itself fails (Python missing, bad input),
+the command goes through: a broken guard must not stop every command. The hook needs `python3` on `PATH`, so on
+Windows without it the guard does nothing.
+
+To use the hook without the plugin, add it to `.claude/settings.json` from a checkout:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+      "hooks": [{"type": "command", "command": "python3 -I /path/to/keyrelay/hooks/guard_secrets.py", "timeout": 5}]
+    }]
+  }
+}
+```
+
+## Use with any coding agent
 
 Add this to your agent instructions:
 
 > When a command needs a credential, run it with `npx keyrelay run --env VARIABLE -- COMMAND` (or `--stdin` if the tool reads it from standard input) and show me the printed link. Leave the runner waiting while I enter the credential. For several credentials, repeat `--field NAME=Label`; the command receives them as one JSON object. The command gets a minimal environment; if it needs another variable, such as `SSH_AUTH_SOCK` or `HTTPS_PROXY`, add `--pass-env NAME`, which shows its value on the approval page. Never ask me to paste credentials into the conversation.
 
-## How it works
+## How `keyrelay run` works
 
 1. The agent runs the command through Keyrelay. It starts a broker on `127.0.0.1` and prints a one-time link.
 2. You open the link, check the exact command, and type the key.
 3. Keyrelay hands the key to that command once and returns its exit status and output, with the key replaced by
    `[REDACTED]`.
 
-One standard-library Python file (about 700 lines, no dependencies) plus a small npm launcher. Runs locally, no
-account. Multiple fields, sign-in flows, and a Tailscale broker for entering keys from your phone are in
-[Usage](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md).
+The command runs with a minimal environment: `PATH`, your account's `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`,
+`TERM`, `TZ`, and the secret. The approval page shows its resolved path, working directory, `HOME`, every PATH
+directory your account can write, and any variable added with `--pass-env NAME`
+([details](docs/usage.md#the-commands-environment)).
+
+Standard-library Python plus a small npm launcher, no dependencies, no account. Multiple fields, sign-in flows,
+and a Tailscale broker for entering keys from your phone are in [Usage](docs/usage.md).
 
 ## Security
 
 Keyrelay keeps the secret out of the conversation, shell history, and command arguments. The broker accepts only
 its exact loopback `Host` and same-origin posts, each link works once and expires after five minutes, and any echo
-of the secret in the output is redacted.
+of the secret in the output is redacted. `keyrelay audit` and the guard make no network requests, write nothing, and print
+only masked values. `audit` runs `git ls-files` (with `core.fsmonitor` off) to tell you whether a file is
+tracked.
 
 ### What it doesn't protect against
 
@@ -58,6 +149,12 @@ of the secret in the output is redacted.
 - **Other processes running as you.** They can read a process's environment and memory; use `--stdin` if that
   matters. Python can't scrub secrets from memory.
 - **What the target tool keeps.** A CLI may save its own session or token to disk.
+- **A secret already in the conversation.** When the guard blocks a command, the value is already in the chat
+  transcript. The guard stops it from running and from being saved as a rule; rotate it anyway.
+- **An agent trying to get around the guard.** Splitting, encoding, or reading a secret from a file defeats it.
+  It catches accidents, not intent.
+- **Formats it doesn't know.** A short password in an unusual place, or a provider format not on the list, passes.
+  `keyrelay audit` doesn't read git history; use a history scanner for that.
 - **Your other devices on your Tailnet**, in Tailscale mode: any device signed in as you can open a pending link.
 
 Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md](SECURITY.md).
@@ -76,35 +173,17 @@ From 0.1.6 to 0.2.0 ([changelog](CHANGELOG.md)):
 - **`serve` requires `--auth serve` or `--auth whois`.** 0.1.6 rejects `--auth`, so update
   `keyrelay.py` and the service unit together. Behind Tailscale Serve, add `--auth serve` to an existing
   `keyrelay serve --email ... --host ...` command or unit. Behind your own reverse proxy, use
-  `--auth whois --host HOST` with the `Host` your proxy sends; see
-  [Usage](https://github.com/colefoster/keyrelay/blob/main/docs/usage.md).
+  `--auth whois --host HOST` with the `Host` your proxy sends; see [Usage](docs/usage.md).
 
 ## Development
 
 ```sh
 python3 -m unittest discover -s tests
+claude plugin validate --strict .
 ```
 
-### Draft Claude Code secret hook
-
-The optional source-checkout prototype in [`hooks/`](hooks/) blocks recognizable
-credentials in submitted prompts and replaces them in successful tool results
-with instructions to use Keyrelay. It is **not installed automatically**.
-
-Run its offline check (Python 3.9+, no dependencies):
-
-```sh
-python3 -m unittest discover -s tests -p 'test_redaction_hook.py'
-printf '%s\n' '{"hook_event_name":"UserPromptSubmit","prompt":"hello"}' \
-  | python3 hooks/redact_secrets.py --event UserPromptSubmit
-```
-
-The clean prompt prints nothing and exits 0. For manual installation, contract
-details, and synthetic-only evaluation, read the
-[specification](docs/redaction-hook-spec.md). **Hooks cannot guarantee credentials
-stay out of local transcripts/history or pre-hook telemetry.** Read
-[`NOTES.md`](NOTES.md) before relying on this draft; keep real credentials in
-Keyrelay's browser form.
+[`hooks/redact_secrets.py`](hooks/redact_secrets.py) is an older, separate draft that redacts credentials in
+prompts and tool output. It isn't part of the plugin; see its [specification](docs/redaction-hook-spec.md).
 
 ## License
 

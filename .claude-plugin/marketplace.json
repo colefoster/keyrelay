@@ -1,0 +1,15 @@
+{
+  "name": "keyrelay",
+  "description": "Keyrelay: credential handoff and secret guards for Claude Code.",
+  "owner": {
+    "name": "Cole Foster",
+    "url": "https://github.com/colefoster"
+  },
+  "plugins": [
+    {
+      "name": "keyrelay",
+      "source": "./",
+      "description": "Block literal secrets in Bash commands, audit saved permission rules, and hand credentials to commands without pasting them into chat."
+    }
+  ]
+}
