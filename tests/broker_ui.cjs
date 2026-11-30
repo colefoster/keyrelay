@@ -9,8 +9,8 @@ const SCRIPT = fs.readFileSync(0, 'utf8');
 const FAKE = 'demo-value';
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(names = null) {
-  const page = {fetches: [], timers: new Map(), nextTimer: 1, listener: null, active: null};
+function setup(names = null, expiresIn = 300) {
+  const page = {fetches: [], timers: new Map(), nextTimer: 1, listener: null, active: null, clock: 1e12, intervals: new Map()};
   const focusable = el => Object.assign(el, {focus() { page.active = el; }});
   const button = {disabled: false, textContent: 'Send once'};
   const inputs = (names || ['secret']).map(name => focusable({value: '', disabled: false, dataset: {name}}));
@@ -24,7 +24,7 @@ function setup(names = null) {
   }});
   const form = {
     removed: false,
-    dataset: names ? {bundle: '1'} : {},
+    dataset: names ? {bundle: '1', expiresIn: String(expiresIn)} : {expiresIn: String(expiresIn)},
     addEventListener(type, fn) { assert.strictEqual(type, 'submit'); page.listener = fn; },
     querySelector(selector) { assert.strictEqual(selector, 'button'); return button; },
     querySelectorAll() { return inputs; },
@@ -32,7 +32,8 @@ function setup(names = null) {
   };
   const h1 = {textContent: 'Ready for a secret'};
   const intro = {textContent: 'Review the command before supplying the secret. The request expires after five minutes.'};
-  const elements = {form, message, intro, reveal};
+  const countdown = {textContent: ''};
+  const elements = {form, message, intro, reveal, countdown};
   const document = {
     title: 'Ready for a secret · Keyrelay',
     getElementById: id => elements[id] || null,
@@ -52,11 +53,15 @@ function setup(names = null) {
     location: {pathname: '/r/fake-request'},
     setTimeout(fn, ms) { const id = page.nextTimer++; page.timers.set(id, {fn, ms}); return id; },
     clearTimeout(id) { page.timers.delete(id); },
+    setInterval(fn, ms) { const id = page.nextTimer++; page.intervals.set(id, {fn, ms}); return id; },
+    clearInterval(id) { page.intervals.delete(id); },
+    Date: {now: () => page.clock},
   });
   vm.runInContext(SCRIPT, context);
   assert.ok(page.listener, 'submit listener registered');
   const submit = () => page.listener({preventDefault() {}});
-  return {page, button, input, inputs, message, form, h1, intro, document, submit, reveal};
+  const advance = seconds => { page.clock += seconds * 1000; page.intervals.forEach(({fn}) => fn()); };
+  return {page, button, input, inputs, message, form, h1, intro, document, submit, reveal, countdown, advance};
 }
 
 function response(status) {
@@ -83,6 +88,18 @@ function assertSucceeded(ui) {
   assert.strictEqual(ui.message.classList.contains('error'), false);
   assert.strictEqual(ui.page.active, ui.message);
   assert.strictEqual(ui.page.timers.size, 0, 'timeout cleared');
+  assert.strictEqual(ui.page.intervals.size, 0, 'countdown stopped');
+}
+
+function assertExpired(ui) {
+  assert.strictEqual(ui.h1.textContent, 'This request expired');
+  assert.strictEqual(ui.document.title, 'Expired · Keyrelay');
+  assert.match(ui.message.textContent, /expired\. Ask your agent for a new link/);
+  assert.ok(ui.inputs.every(input => input.disabled && input.value === '' && input.type === 'password'));
+  assert.strictEqual(ui.button.disabled, true);
+  assert.strictEqual(ui.reveal.disabled, true);
+  assert.strictEqual(ui.button.textContent, 'Expired');
+  assert.strictEqual(ui.page.intervals.size, 0, 'countdown stopped');
 }
 
 function assertRecovered(ui, pattern) {
@@ -193,11 +210,44 @@ const scenarios = {
     assertRecovered(ui, /Could not confirm delivery/);
   },
 
+  async countdownLocksThePageAtExpiry() {
+    const ui = setup(null, 125);
+    assert.strictEqual(ui.countdown.textContent, 'Expires in 2:05.');
+    ui.advance(65);
+    assert.strictEqual(ui.countdown.textContent, 'Expires in 1:00.');
+    ui.input.value = FAKE;
+    ui.advance(60);
+    assertExpired(ui);
+    ui.submit();
+    await flush();
+    assert.strictEqual(ui.page.fetches.length, 0, 'nothing sent after expiry');
+  },
+
+  async sleptTabExpiresOnSubmit() {
+    // A background tab may skip interval ticks; the submit itself checks the clock.
+    const ui = setup(null, 10);
+    ui.page.clock += 11000;
+    ui.input.value = FAKE;
+    ui.submit();
+    await flush();
+    assert.strictEqual(ui.page.fetches.length, 0);
+    assertExpired(ui);
+  },
+
+  async brokerExpiryLocksThePage() {
+    const ui = setup();
+    ui.input.value = FAKE;
+    ui.submit();
+    await flush();
+    ui.page.fetches[0].resolve(response(404));
+    await flush();
+    assertExpired(ui);
+  },
+
   async httpErrorsAreCategorized() {
     const expected = {
       400: /^Not accepted\. This request may already have a secret/,
       403: /^Access denied\./,
-      404: /expired or was already completed/,
       500: /^Not sent \(error 500\)/,
     };
     for (const [status, pattern] of Object.entries(expected)) {
