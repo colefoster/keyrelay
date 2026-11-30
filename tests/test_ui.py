@@ -29,6 +29,11 @@ class BrokerPageTest(unittest.TestCase):
         self.assertIn('data-bundle="1"', multi)
         self.assertEqual(multi.count("<input"), 2)
 
+    def test_page_carries_remaining_seconds(self):
+        import time
+        body = keyrelay.page(dict(item(), expires=time.monotonic() + 42.5), "abc")
+        self.assertIn('data-expires-in="42"', body)
+
     def test_used_request_has_no_form(self):
         body = keyrelay.page(item("ready"), "abc")
         self.assertNotIn("<form", body)

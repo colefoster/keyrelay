@@ -98,8 +98,9 @@ HEAD = """<!doctype html><html lang="en"><meta charset="utf-8">
   .instructions{white-space:pre-wrap;overflow-wrap:anywhere}#reveal{background:transparent;color:#cbd5e1;border:1px solid #64748b}
   </style><main><div class="eyebrow">One-time credential handoff</div>"""
 
-FORM = """<form id="form" autocomplete="off" data-bundle="%s">%s
+FORM = """<form id="form" autocomplete="off" data-bundle="%s" data-expires-in="%d">%s
   <p id="hint" class="hint">Sent once, only to this request. The fields clear after every attempt.</p>
+  <p id="countdown" class="hint" aria-live="off"></p>
   <button type="submit">Send once</button>
   <button id="reveal" type="button" aria-pressed="false">Show values</button>
 </form>
@@ -111,7 +112,36 @@ const message = document.getElementById('message');
 const reveal = document.getElementById('reveal');
 const inputs = [...form.querySelectorAll('input')];
 const button = form.querySelector('button');
+const countdown = document.getElementById('countdown');
+// The broker counts its own deadline; this one only locks the page so nobody types into a dead request.
+const deadline = Date.now() + Number(form.dataset.expiresIn) * 1000;
 let sending = false;
+let expired = false;
+let ticker = null;
+function remaining() {
+  return Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+}
+function expire() {
+  expired = true;
+  clearInterval(ticker);
+  inputs.forEach(input => { input.value = ''; });
+  setVisible(false);
+  setDisabled(true);
+  button.textContent = 'Expired';
+  countdown.textContent = '';
+  document.querySelector('h1').textContent = 'This request expired';
+  document.getElementById('intro').textContent = 'Nothing was sent. Ask your agent for a new link.';
+  document.title = 'Expired · Keyrelay';
+  show('This link expired. Ask your agent for a new link.', true);
+}
+function tick() {
+  const left = remaining();
+  if (left === 0) {
+    if (!sending) expire();
+    return;
+  }
+  countdown.textContent = 'Expires in ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + '.';
+}
 function setVisible(visible) {
   inputs.forEach(input => { input.type = visible ? 'text' : 'password'; });
   reveal.textContent = visible ? 'Hide values' : 'Show values';
@@ -127,11 +157,12 @@ function show(text, error) {
   message.classList.toggle('error', error);
 }
 reveal.addEventListener('click', () => {
-  if (!sending) setVisible(reveal.getAttribute('aria-pressed') !== 'true');
+  if (!sending && !expired) setVisible(reveal.getAttribute('aria-pressed') !== 'true');
 });
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (sending) return;
+  if (sending || expired) return;
+  if (remaining() === 0) return expire();
   sending = true;
   const secret = form.dataset.bundle
     ? JSON.stringify(Object.fromEntries(inputs.map(input => [input.dataset.name, input.value])))
@@ -158,6 +189,7 @@ form.addEventListener('submit', async event => {
   }
   sending = false;
   if (response && response.ok) {
+    clearInterval(ticker);
     form.remove();
     document.querySelector('h1').textContent = 'Secret sent';
     document.getElementById('intro').textContent = 'Keyrelay accepted the secret for this request. Check your terminal for the command result.';
@@ -166,18 +198,20 @@ form.addEventListener('submit', async event => {
     message.focus();
     return;
   }
+  const status = response ? response.status : 0;
+  if (status === 404 || remaining() === 0) return expire();
   setDisabled(false);
   button.textContent = 'Send once';
-  const status = response ? response.status : 0;
   show(
     status === 0 ? 'Could not confirm delivery. It may have arrived: check your terminal before sending again, or reload this page to see whether the request is still waiting.'
     : status === 400 ? 'Not accepted. This request may already have a secret, or a value was empty or too long. Reload this page to check whether it is still waiting.'
-    : status === 404 ? 'This request expired or was already completed. Ask your agent for a new link.'
     : status === 403 ? 'Access denied. Open the link on the computer running the command, or with the Tailscale account the broker allows.'
     : 'Not sent (error ' + status + '). Reload this page to check whether the request is still waiting.',
     true);
   inputs[0].focus();
 });
+tick();
+ticker = setInterval(tick, 1000);
 </script>"""
 
 
@@ -200,7 +234,8 @@ def page(item, request_id):
             for i, field in enumerate(fields))
         if item["note"]:
             body = '<p class="instructions">' + html.escape(item["note"]) + "</p>"
-        body += FORM % ("1" if item["fields"] else "", inputs) + SCRIPT
+        left = max(0, int(item.get("expires", time.monotonic() + TTL) - time.monotonic()))
+        body += FORM % ("1" if item["fields"] else "", left, inputs) + SCRIPT
     return (HEAD % html.escape(status) + "<h1>" + html.escape(status) + '</h1><p id="intro">' + intro + "</p>"
             + "<dl><dt>Environment variable / input</dt><dd>" + html.escape(item["target"]) + "</dd>"
             + "<dt>Command</dt><dd>" + html.escape(item["command"]) + "</dd>"
