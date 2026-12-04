@@ -6,7 +6,7 @@
   "source": ".",
   "destination": "/opt/keyrelay",
   "service": "keyrelay.service",
-  "health_url": "https://key.colefoster.ca/health",
+  "health_url": "https://ash.tailf89aba.ts.net:8443/health",
   "access": "tailnet",
   "include": ["keyrelay.py"]
 }
