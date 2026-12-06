@@ -104,6 +104,7 @@ class LiveCommandTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.stub_dir, cls.env = stub_env()
+        cls.addClassCleanup(shutil.rmtree, cls.stub_dir, ignore_errors=True)
         cls.port = free_port()
         argv = [sys.executable, SCRIPT] + [a.format(port=cls.port) for a in LIVE_ARGS]
         cls.proc = Process(argv, cls.env)
@@ -112,7 +113,6 @@ class LiveCommandTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.stderr = cls.proc.stop()
-        shutil.rmtree(cls.stub_dir, ignore_errors=True)
 
     def get(self, *args, **kwargs):
         return call(self.port, *args, **kwargs)
@@ -209,7 +209,7 @@ class ServiceFileTest(unittest.TestCase):
         email = argv[argv.index("--email") + 1]
         self.assertTrue(email.endswith("@example.com"))
         stub_dir, env = stub_env()
-        self.addCleanup(shutil.rmtree, stub_dir, True)
+        self.addCleanup(shutil.rmtree, stub_dir, ignore_errors=True)
         proc = Process(argv, env)
         try:
             proc.wait_listening(port)
