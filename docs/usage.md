@@ -138,6 +138,11 @@ process:** anything on the host can connect over loopback and send its own ident
 here, `X-Real-IP` in whois mode), so run the broker only on a machine with no untrusted users or processes. **Don't use Tailscale
 Funnel or a public reverse proxy.** The secret still goes to the command on the machine that runs `keyrelay run`.
 
+On macOS the `npx` launcher uses the first of `/usr/bin/python3`, `/opt/homebrew/bin/python3` and `/usr/local/bin/python3`, never a `python3` from PATH, so it picks Apple's
+Python whenever it exists. That Python links LibreSSL without TLS 1.3, so `--url` connections use TLS 1.2. To get TLS 1.3 (and the
+post-quantum key exchange Tailscale Serve offers), run `keyrelay.py` with a newer Python directly, for example
+`/opt/homebrew/bin/python3 keyrelay.py run --url ...`.
+
 ### Behind your own reverse proxy: `--auth whois`
 
 If a reverse proxy on the same machine terminates HTTPS on its Tailnet address, use whois mode instead:

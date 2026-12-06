@@ -142,7 +142,7 @@ are in [Usage](docs/usage.md).
 
 Keyrelay keeps the secret out of the conversation, shell history, and command arguments. The broker accepts only
 its exact loopback `Host` and same-origin posts, each link works once and expires after five minutes, and any exact copy of the
-secret in the output is replaced with `[REDACTED]`. `keyrelay audit` and the guard make no network requests, write nothing, and print
+secret in the output is replaced with `[REDACTED]`. `keyrelay audit` and the guard make no network requests, keep no record of what they find, and print
 only masked values. `audit` runs `git ls-files` (with `core.fsmonitor` off) to tell you whether a file is
 tracked.
 
