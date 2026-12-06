@@ -4,6 +4,8 @@
 # value and sends it, and docs/site-demo/render.py turns the terminal output and screenshots into the GIF.
 # Needs Docker with host networking that reaches the container's 127.0.0.1 (OrbStack, or Docker on Linux),
 # Node 22+, ffmpeg, Python 3 with Pillow, and Chromium or Chrome (set CHROME to pick one).
+# The renderer's default font is macOS Menlo; elsewhere set DEMO_FONT to a monospace .ttf/.ttc.
+# KEEP=<dir> copies the raw captures there for inspection.
 # Usage: docs/make-site-demo.sh [OUTPUT.gif]   (default: site/keyrelay-demo.gif)
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
