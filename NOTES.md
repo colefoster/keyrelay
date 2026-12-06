@@ -1,4 +1,4 @@
-# xp-54q draft notes
+# Redaction hook: design notes
 
 This draft installs nothing by itself. `hooks/install.py` (dry run by default) edits
 a settings file only with `--apply`. No credentials or existing transcripts are read.
@@ -10,7 +10,7 @@ No release, push, upload, paid API call, or public service.
   There is no verified minimum supported Claude Code version. The official docs
   checked 2026-10-29 support all-tool `updatedToolOutput`, prompt echo suppression,
   and `onFailure`, but older builds may ignore them.
-- **The requested guarantee that raw values never enter a transcript is not
+- **A guarantee that raw values never enter a transcript is not
   achievable with this hook pair.** Official docs say blocked prompt text can
   remain in local storage, and tool telemetry captures original results before
   the post hook. This prototype never rewrites existing transcripts.
@@ -49,7 +49,7 @@ No release, push, upload, paid API call, or public service.
 5. Security review for retention, host failure behavior, and replacement-schema
    edge cases. Decide whether source-side wrappers or an SDK boundary are needed.
 6. Review packaging/install UX and obtain separate release authorization. This
-   draft does not authorize installation or distribution.
+   draft is not ready for installation or distribution.
 
 ## Reproducible checks
 

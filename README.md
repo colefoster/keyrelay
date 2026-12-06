@@ -31,8 +31,8 @@ secret still gets typed into the conversation and run. Keyrelay adds three piece
 
 ## Quickstart (60 seconds)
 
-Needs Node.js 18+ and Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or
-`/usr/local/bin/python3` (on macOS and Linux the npm launcher doesn't use the Python on `PATH`).
+Needs Node.js 18+ and Python 3.9+ in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`.
+Python elsewhere (pyenv, asdf, Nix)? Run `python3 keyrelay.py` from a clone with the same arguments.
 
 ### 1. Check what's already saved
 
@@ -135,8 +135,7 @@ directory your account can write, and any variable added with `--pass-env NAME`
 ([details](docs/usage.md#the-commands-environment)).
 
 Standard-library Python plus a small npm launcher, no dependencies, no account. Multiple fields, sign-in flows,
-and a Tailscale broker for entering keys from another device on your Tailnet (not yet tested from a phone)
-are in [Usage](docs/usage.md).
+and entering a key from another device over Tailscale (experimental) are in [Usage](docs/usage.md).
 
 ## Security
 
@@ -186,6 +185,9 @@ From 0.1.6 to 0.2.0 ([changelog](CHANGELOG.md)):
 python3 -m unittest discover -s tests
 claude plugin validate --strict .
 ```
+
+When releasing, bump the `keyrelay@` version pinned in `skills/keyrelay/SKILL.md` and `skills/audit/SKILL.md`
+along with `package.json`.
 
 [`hooks/redact_secrets.py`](hooks/redact_secrets.py) is an older, separate draft that redacts credentials in
 prompts and tool output. It isn't part of the plugin. `python3 hooks/install.py` adds it to your Claude Code

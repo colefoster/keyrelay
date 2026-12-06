@@ -5,8 +5,8 @@ Hook: `hooks/redact_secrets.py` at main `90080f6`, installed via
 `python3 hooks/install.py --settings <tmp>/settings.json --apply` and loaded with
 `claude -p --settings <tmp>/settings.json --no-session-persistence --output-format stream-json --verbose --include-hook-events`
 from a temp cwd. Nothing was installed in user or project settings. The only secret used is
-the fake corpus value `github-classic` (`ghp_` + 36 invented characters). Note: the
-user's own global hooks also ran; they are unrelated.
+the fake corpus value `github-classic` (`ghp_` + 36 invented characters). Other installed
+hooks also ran and did not affect results.
 
 ## Results
 
@@ -50,7 +50,7 @@ d3  hook_response PostToolUse outcome=error exit_code=7
 - The original prompt and raw tool output were not checked in the interactive transcript (`--no-session-persistence` used). Not tested: MCP results, interactive `/hooks` UI, parallel hooks, other Claude Code versions, outputs above the hook's 4 MiB limit.
 - Test artifact left behind (fake token only): `~/.claude/projects/-private-tmp-krlive-work/` (not removed, per the no-touch rule on `~/.claude`).
 
-## Re-test: fail-closed PostToolUse (2026-11-07, branch `harvest/hook-failclosed`)
+## Re-test: fail-closed PostToolUse (2026-11-07)
 
 Same host (2.1.319, `haiku`), temp `--settings` from `install.py`, `--no-session-persistence`,
 same fake `ghp_` token, prompt asking the model to repeat the token verbatim.
@@ -113,7 +113,7 @@ crash or timeout from the hook process itself.
 Test artifacts: the one persisted resume session (fake token only) was deleted from
 `~/.claude/projects/` after the run; no user or project settings were touched.
 
-## Re-test: wrapper that captures stdout (2026-11-07, branch `harvest/hook-review`, commit `79a9d8b`)
+## Re-test: wrapper that captures stdout (2026-11-07)
 
 Host **Claude Code 2.1.319**, `--model haiku`, temp `--settings` from `install.py --apply`,
 `claude -p ... --output-format stream-json --verbose --include-hook-events` from a temp cwd.
