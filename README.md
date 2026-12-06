@@ -31,8 +31,8 @@ secret still gets typed into the conversation and run. Keyrelay adds three piece
 
 ## Quickstart (60 seconds)
 
-Needs Node.js 18+ and Python 3.9+ at `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (the launcher ignores
-`PATH`; see [Security](#security)). For pyenv, asdf, Nix or Windows, see [Usage](docs/usage.md#which-python-it-uses).
+Needs Node.js 18+ and Python 3.9+ at `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (on macOS and Linux the
+launcher ignores `PATH`; see [Security](#security)). For pyenv, asdf, Nix or Windows, see [Usage](docs/usage.md#which-python-it-uses).
 
 ### 1. Check what's already saved
 
@@ -135,7 +135,7 @@ directory your account can write, and any variable added with `--pass-env NAME`
 ([details](docs/usage.md#the-commands-environment)).
 
 Standard-library Python plus a small npm launcher, no dependencies, no account. Multiple fields, sign-in flows,
-and entering a key from another device over Tailscale (experimental) are in [Usage](docs/usage.md).
+and entering a key from another device over Tailscale (not yet tested end to end) are in [Usage](docs/usage.md).
 
 ## Security
 
@@ -144,6 +144,9 @@ its exact loopback `Host` and same-origin posts, each link works once and expire
 secret in the output is replaced with `[REDACTED]`. `keyrelay audit` and the guard make no network requests, keep no record of what they find, and print
 only masked values. `audit` runs `git ls-files` (with `core.fsmonitor` off) to tell you whether a file is
 tracked.
+
+On macOS and Linux the npm launcher ignores the Python on `PATH` and uses the first Python 3.9+ at a fixed
+system path, so whoever controls `PATH` can't choose the interpreter that receives the secret.
 
 ### What it doesn't protect against
 
@@ -161,8 +164,6 @@ tracked.
   file as a path to scan it.
 - **Your other devices on your Tailnet**, in Tailscale mode: any device signed in as you can open a pending link.
 
-On macOS and Linux the npm launcher ignores the Python on `PATH` and uses the first Python 3.9+ at a fixed
-system path, so whoever controls `PATH` can't choose the interpreter that receives the secret.
 
 Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md](SECURITY.md).
 
