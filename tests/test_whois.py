@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -111,6 +112,7 @@ class LiveCommandTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.stderr = cls.proc.stop()
+        shutil.rmtree(cls.stub_dir, ignore_errors=True)
 
     def get(self, *args, **kwargs):
         return call(self.port, *args, **kwargs)
@@ -206,7 +208,8 @@ class ServiceFileTest(unittest.TestCase):
         host = argv[argv.index("--host") + 1]
         email = argv[argv.index("--email") + 1]
         self.assertTrue(email.endswith("@example.com"))
-        _, env = stub_env()
+        stub_dir, env = stub_env()
+        self.addCleanup(shutil.rmtree, stub_dir, True)
         proc = Process(argv, env)
         try:
             proc.wait_listening(port)
