@@ -108,6 +108,8 @@ class LiveCommandTest(unittest.TestCase):
         cls.port = free_port()
         argv = [sys.executable, SCRIPT] + [a.format(port=cls.port) for a in LIVE_ARGS]
         cls.proc = Process(argv, cls.env)
+        # tearDownClass is skipped when setUpClass fails; stop the broker anyway.
+        cls.addClassCleanup(lambda: cls.proc.child.poll() is None and cls.proc.stop())
         cls.proc.wait_listening(cls.port)
 
     @classmethod
