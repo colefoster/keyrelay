@@ -39,7 +39,7 @@
 <article class="doc">
   <p class="kicker t-sm">Guide · trust and architecture</p>
   <h1>How Keyrelay works, and what it trusts</h1>
-  <p class="lead t-lg muted">Keyrelay is about 1,200 lines of standard-library Python in two files, plus a small npm launcher. This guide follows a key from your keyboard to the command, names every check on the way, and lists what Keyrelay leaves out of scope.</p>
+  <p class="lead t-lg muted">Keyrelay is about 1,350 lines of standard-library Python in three files, plus a small npm launcher. This guide follows a key from your keyboard to the command, names every check on the way, and lists what Keyrelay leaves out of scope.</p>
 
   <h2>The path a key takes</h2>
   <ol class="flow">
@@ -56,7 +56,7 @@
   <h3>Who can open the form</h3>
   <ul>
     <li><strong>Local mode:</strong> the broker binds to <code>127.0.0.1</code> on a random port and answers only when the connection comes from <code>127.0.0.1</code> and the <code>Host</code> header is exactly <code>127.0.0.1:port</code>. That blocks DNS-rebinding pages that point another name at your machine.</li>
-    <li><strong>Tailscale mode:</strong> the <code>Host</code> header must match <code>--host</code> (letter case aside), and the <code>Tailscale-User-Login</code> header set by Tailscale Serve must match <code>--email</code>.</li>
+    <li><strong>Tailscale mode:</strong> the <code>Host</code> header must match <code>--host</code> (letter case aside), and the signed-in user must match <code>--email</code>. With <code>--auth serve</code> that user comes from the <code>Tailscale-User-Login</code> header set by Tailscale Serve; with <code>--auth whois</code>, from <code>tailscale whois</code> of the address a reverse proxy on the same host passes in <code>X-Real-IP</code>.</li>
     <li><strong>Both modes:</strong> a form post that carries an <code>Origin</code> from another site is refused.</li>
   </ul>
   <h3>Who can collect the key</h3>

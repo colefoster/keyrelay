@@ -121,7 +121,7 @@ class SiteTest(unittest.TestCase):
     def test_line_count_claims_match_the_code(self):
         root = os.path.dirname(SITE)
         lines = 0
-        for name in ("keyrelay.py", "keyrelay_scan.py"):
+        for name in ("keyrelay.py", "keyrelay_scan.py", os.path.join("hooks", "guard_secrets.py")):
             with open(os.path.join(root, name), encoding="utf-8") as f:
                 lines += sum(1 for _ in f)
         claims = []

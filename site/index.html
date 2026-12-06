@@ -4,16 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Keyrelay: give your agent an API key without pasting it into chat</title>
-<meta name="description" content="Keyrelay prints a single use link so you can type an API key in your browser. The key goes to one command your coding agent runs, never into the chat. Free, MIT licensed, two small Python files.">
+<meta name="description" content="Keyrelay finds API keys your coding agent already saved, blocks commands that contain one, and prints a single use link so you can type the key in your browser. The key goes to one command, never into the chat. Free, MIT licensed, three small Python files.">
 <link rel="canonical" href="https://keyrelay.colefoster.ca/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Keyrelay: give your agent the key, keep it out of the chat">
-<meta property="og:description" content="A single use link for the API key your coding agent needs. The key goes to one command and never into the conversation.">
+<meta property="og:description" content="Find saved secrets, block commands that contain one, and hand the key your coding agent needs to one command through a single use link.">
 <meta property="og:url" content="https://keyrelay.colefoster.ca/">
 <meta property="og:image" content="https://keyrelay.colefoster.ca/og.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Keyrelay: give your agent the key, keep it out of the chat">
-<meta name="twitter:description" content="A single use link for the API key your coding agent needs. Free and MIT licensed.">
+<meta name="twitter:description" content="Find saved secrets, block commands that contain one, and hand keys to commands through a single use link. Free and MIT licensed.">
 <meta name="twitter:image" content="https://keyrelay.colefoster.ca/og.png">
 <meta name="theme-color" content="#181818">
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -62,7 +62,7 @@
         <span class="line ha i2">Give your agent<br class="m"> the key,</span>
         <span class="line ha i3">keep it out<br class="m"> of the chat</span>
       </h1>
-      <p class="sub t-lg muted ha i4">Keyrelay prints a single use link. You open it, check the command, and type the key. It goes straight to that one command and never into the conversation.</p>
+      <p class="sub t-lg muted ha i4">Keyrelay finds secrets your agent already saved, blocks commands that contain one, and gives you a single use link to type the key instead. It goes straight to that one command and never into the conversation.</p>
       <div class="cta-row ha i6">
         <div class="cmd">
           <code class="t-sm"><span class="kr">npx keyrelay run --env DEMO_TOKEN</span> <span class="sep">--</span> <span class="you">printenv DEMO_TOKEN</span></code>
@@ -73,9 +73,13 @@
         </div>
         <p class="cmd-key t-xs faint"><span class="kr">keyrelay run --env NAME</span> asks you for the secret, then <span class="sep">--</span> <span class="you">your command</span> runs with it as <code>$NAME</code></p>
         <p class="status t-sm" role="status" aria-live="polite">Try it with a made up value. Needs Node.js 18+ and Python 3.9+ in a standard location.</p>
+        <div class="cmd plug">
+          <code class="t-sm"><span class="kr">/plugin install keyrelay</span> <span class="sep">--marketplace</span> <span class="you">colefoster/keyrelay</span></code>
+        </div>
+        <p class="cmd-key t-xs faint">In Claude Code 2.1.275 or later: adds the guard, <code>/keyrelay:audit</code>, and a skill that sends credentials through <code>keyrelay run</code></p>
       </div>
       <p class="proof t-sm ha i7">
-        <span><svg class="ico" viewBox="0 0 256 256" aria-hidden="true"><path d="M223.68,66.15,135.68,18a15.88,15.88,0,0,0-15.36,0l-88,48.17a16,16,0,0,0-8.32,14v95.64a16,16,0,0,0,8.32,14l88,48.17a15.88,15.88,0,0,0,15.36,0l88-48.17a16,16,0,0,0,8.32-14V80.18A16,16,0,0,0,223.68,66.15ZM128,32l80.34,44-29.77,16.3-80.35-44ZM128,120,47.66,76l33.9-18.56,80.34,44ZM40,90l80,43.78v85.79L40,175.82Zm176,85.78h0l-80,43.79V133.82l32-17.51V152a8,8,0,0,0,16,0V107.55L216,90v85.77Z"/></svg>Two Python files, about 1,200 lines, no dependencies</span>
+        <span><svg class="ico" viewBox="0 0 256 256" aria-hidden="true"><path d="M223.68,66.15,135.68,18a15.88,15.88,0,0,0-15.36,0l-88,48.17a16,16,0,0,0-8.32,14v95.64a16,16,0,0,0,8.32,14l88,48.17a15.88,15.88,0,0,0,15.36,0l88-48.17a16,16,0,0,0,8.32-14V80.18A16,16,0,0,0,223.68,66.15ZM128,32l80.34,44-29.77,16.3-80.35-44ZM128,120,47.66,76l33.9-18.56,80.34,44ZM40,90l80,43.78v85.79L40,175.82Zm176,85.78h0l-80,43.79V133.82l32-17.51V152a8,8,0,0,0,16,0V107.55L216,90v85.77Z"/></svg>Three Python files, about 1,350 lines, no dependencies</span>
         <span><svg class="ico" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,40H48A16,16,0,0,0,32,56v56c0,52.72,25.52,84.67,46.93,102.19,23.06,18.86,46,25.26,47,25.53a8,8,0,0,0,4.2,0c1-.27,23.910-6.67,47-25.53C198.48,196.67,224,164.72,224,112V56A16,16,0,0,0,208,40Zm0,72c0,37.07-13.66,67.16-40.6,89.42A129.3,129.3,0,0,1,128,223.62a128.25,128.25,0,0,1-38.92-21.81C61.82,179.51,48,149.3,48,112l0-56,160,0ZM82.34,141.66a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35a8,8,0,0,1,11.32,11.32l-56,56a8,8,0,0,1-11.32,0Z"/></svg>Runs locally, no account</span>
       </p>
     </div>
@@ -143,6 +147,33 @@
   </div>
 </section>
 
+<section class="sec" id="guard" aria-labelledby="guard-h">
+  <div class="wrap">
+    <div class="rv">
+      <p class="kicker t-sm">Claude Code plugin</p>
+      <h2 class="h-sec" id="guard-h">Find the secrets already saved, and stop new ones</h2>
+      <p class="lead t-lg muted">When you approve a command with "Yes, and don't ask again", Claude Code saves the whole command as an allow rule. If the command held a password or token, so does the rule. Keyrelay 0.2 adds two checks for that.</p>
+    </div>
+    <div class="grid3">
+      <article class="benefit rv i8">
+        <span class="ib"><svg class="ico" viewBox="0 0 256 256" aria-hidden="true"><path d="M128,128a8,8,0,0,1-3,6.25l-40,32a8,8,0,1,1-10-12.5L107.19,128,75,102.25a8,8,0,1,1,10-12.5l40,32A8,8,0,0,1,128,128Zm48,24H136a8,8,0,0,0,0,16h40a8,8,0,0,0,0-16Zm56-96V200a16,16,0,0,1-16,16H40a16,16,0,0,1-16-16V56A16,16,0,0,1,40,40H216A16,16,0,0,1,232,56ZM216,200V56H40V200H216Z"/></svg></span>
+        <h3 class="t-lg"><code>keyrelay audit</code></h3>
+        <p class="t-base muted"><code>npx keyrelay audit</code> checks this project's <code>.claude/</code>, <code>~/.claude/</code> and <code>~/.claude.json</code> for saved credentials, or every project under a directory you name. Findings show the program name and a masked value. It exits 1 when it finds one, so it fits CI and pre-commit.</p>
+      </article>
+      <article class="benefit rv i23">
+        <span class="ib"><svg class="ico" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,40H48A16,16,0,0,0,32,56v56c0,52.72,25.52,84.67,46.93,102.19,23.06,18.86,46,25.26,47,25.53a8,8,0,0,0,4.2,0c1-.27,23.910-6.67,47-25.53C198.48,196.67,224,164.72,224,112V56A16,16,0,0,0,208,40Zm0,72c0,37.07-13.66,67.16-40.6,89.42A129.3,129.3,0,0,1,128,223.62a128.25,128.25,0,0,1-38.92-21.81C61.82,179.51,48,149.3,48,112l0-56,160,0ZM82.34,141.66a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35a8,8,0,0,1,11.32,11.32l-56,56a8,8,0,0,1-11.32,0Z"/></svg></span>
+        <h3 class="t-lg">The guard hook</h3>
+        <p class="t-base muted">A <code>PreToolUse</code> hook denies a Bash command with a literal secret before it runs or reaches the approval prompt, and tells Claude to rerun it through <code>keyrelay run</code>. A file write or edit with one goes to you to approve.</p>
+      </article>
+      <article class="benefit rv i24">
+        <span class="ib"><svg class="ico" viewBox="0 0 256 256" aria-hidden="true"><path d="M223.68,66.15,135.68,18a15.88,15.88,0,0,0-15.36,0l-88,48.17a16,16,0,0,0-8.32,14v95.64a16,16,0,0,0,8.32,14l88,48.17a15.88,15.88,0,0,0,15.36,0l88-48.17a16,16,0,0,0,8.32-14V80.18A16,16,0,0,0,223.68,66.15ZM128,32l80.34,44-29.77,16.3-80.35-44ZM128,120,47.66,76l33.9-18.56,80.34,44ZM40,90l80,43.78v85.79L40,175.82Zm176,85.78h0l-80,43.79V133.82l32-17.51V152a8,8,0,0,0,16,0V107.55L216,90v85.77Z"/></svg></span>
+        <h3 class="t-lg">One plugin install</h3>
+        <p class="t-base muted"><code>/plugin install keyrelay --marketplace colefoster/keyrelay</code> adds the guard, <code>/keyrelay:audit</code>, and a skill that tells Claude to use <code>keyrelay run</code> for credentials. On Claude Code before 2.1.275, run <code>/plugin marketplace add colefoster/keyrelay</code>, then <code>/plugin install keyrelay@keyrelay</code>.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
 <section class="sec" id="how" aria-labelledby="how-h">
   <div class="wrap">
     <div class="rv">
@@ -197,9 +228,9 @@
     <div class="rv">
       <p class="kicker t-sm">See a real run</p>
       <h2 class="h-sec" id="proof-h">Small enough to read before you trust it</h2>
-      <p class="lead t-lg muted">This recording shows a full 0.2 handoff, as a coding agent would run it. The approval page shows the resolved program, working directory and a countdown before you send anything. The tool behind it is two files you can read in an afternoon.</p>
+      <p class="lead t-lg muted">This recording shows a full 0.2 handoff, as a coding agent would run it. The approval page shows the resolved program, working directory and a countdown before you send anything. The tool behind it is three files you can read in an afternoon.</p>
       <dl class="facts">
-        <div><dt class="t-sm">lines of standard library Python</dt><dd class="t-4xl">~1,200</dd></div>
+        <div><dt class="t-sm">lines of standard library Python</dt><dd class="t-4xl">~1,350</dd></div>
         <div><dt class="t-sm">third party dependencies</dt><dd class="t-4xl">0</dd></div>
       </dl>
       <a class="btn btn-ghost proof-link" href="https://github.com/colefoster/keyrelay/blob/main/keyrelay.py">Read keyrelay.py on GitHub</a>
