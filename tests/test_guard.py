@@ -4,6 +4,7 @@ import base64
 import json
 from pathlib import Path
 import re
+import string
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 import keyrelay_scan as scan  # noqa: E402
 from command_corpus import FILE_TEXT, ORDINARY, chars, generated_ordinary, leaky, public_anon_jwt  # noqa: E402
-from secret_corpus import CASES  # noqa: E402
+from secret_corpus import CASES, invented  # noqa: E402
 
 GUARD = ROOT / "hooks" / "guard_secrets.py"
 # Stripe test-mode keys only reach a sandbox account; the guard leaves them alone on purpose.
@@ -67,6 +68,17 @@ class RecallTest(unittest.TestCase):
                     spans = scan.findings(text, "file")
                     self.assertTrue(spans)
                     self.assertTrue(any(value in text[start:end] or text[start:end] in value for start, end, _ in spans))
+
+    def test_other_provider_formats(self):
+        # Formats the README lists that the shared redaction corpus doesn't cover.
+        for label, value in (("openrouter", "sk-or-v1-" + invented(64, "0123456789abcdef")),
+                             ("google", "AIza" + invented(35)),
+                             ("huggingface", "hf_" + invented(34, string.ascii_letters)),
+                             ("sendgrid", "SG." + invented(22) + "." + invented(43, seed=7))):
+            with self.subTest(case=label):
+                text = "value: " + value
+                spans = scan.findings(text, "file")
+                self.assertTrue(any(value in text[start:end] for start, end, _ in spans), spans)
 
     def test_preview_never_contains_the_value(self):
         for label, command, value in leaky():

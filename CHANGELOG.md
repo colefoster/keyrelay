@@ -12,7 +12,7 @@ Breaking changes are listed first. See [Upgrading](README.md#upgrading).
   (allow, ask, deny), `env` blocks, `apiKeyHelper`, and in `~/.claude.json` the saved approvals and each MCP
   server's `env`, `headers`, and `args` (`--api-key VALUE`, `-e NAME=VALUE`). It prints the file,
   the rule's JSON path, the detection rule, the program name with each value masked, and whether git tracks the file. Exit status is 0 when
-  nothing is found, 1 on findings, and 2 when a file can't be read.
+  nothing is found, 1 on findings, and 2 when nothing was found but a file couldn't be read.
 - New `PreToolUse` guard (`hooks/guard_secrets.py`) denies Bash commands that contain a literal credential and asks
   before a file write or edit that adds one. Its message names the rule, never the value, and points Claude at
   `keyrelay run`. It fails open if it can't run.
@@ -23,7 +23,7 @@ Breaking changes are listed first. See [Upgrading](README.md#upgrading).
 - **Breaking:** the command no longer inherits the caller's environment. It gets `PATH`, `HOME`, `USER`,
   `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TZ`, and the secret. `--pass-env NAME` (repeatable) adds a variable and shows
   its value on the approval page. `DYLD_*` and `LD_*` are never passed.
-- **Breaking:** the npm launcher uses the first Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or
+- **Breaking:** on macOS and Linux, the npm launcher uses the first Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or
   `/usr/local/bin/python3`, not the one on `PATH`, and starts it with `-I -S`.
 - The approval page shows the resolved executable, working directory, `HOME`, passed variables, and every PATH
   directory your account can write, with control characters escaped.

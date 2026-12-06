@@ -115,7 +115,8 @@ on once you say you're done.
 
 ## Another device: `--url` with a Tailscale broker
 
-A local link works only on the computer running the command. To enter a secret from your phone, run a persistent
+A local link works only on the computer running the command. To enter a secret from another device on your
+Tailnet (the phone flow has not been tested end to end yet), run a persistent
 broker behind [Tailscale Serve](https://tailscale.com/kb/1312/serve). It must be HTTPS and reachable only on your
 Tailnet.
 

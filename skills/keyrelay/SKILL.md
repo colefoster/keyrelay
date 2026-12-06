@@ -18,10 +18,12 @@ a file, or a permission rule. Have the user enter it in Keyrelay's one-time brow
 
    Use `--stdin` instead of `--env NAME` for tools that read the secret from standard input. For several
    values, repeat `--field NAME=Label`; the command then receives one JSON object.
-2. Show the user the printed `http://127.0.0.1:.../r/...` link and leave the runner waiting. The user checks the
+2. The runner waits up to five minutes, longer than the Bash tool's default two-minute timeout. Run it in the
+   background, or with a timeout of at least 360000 ms. Show the user the printed `http://127.0.0.1:.../r/...`
+   link and leave the runner waiting. The user checks the
    command on that page and types the secret there. The link works once and expires after five minutes.
-3. Keyrelay runs the command with the secret and returns its output with any echo of the secret replaced by
-   `[REDACTED]`.
+3. Keyrelay runs the command with the secret and returns its output with any exact copy of the secret
+   replaced by `[REDACTED]`.
 
 The command gets a minimal environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_*`, `TERM`, `TZ`). If it
 needs another variable, such as `SSH_AUTH_SOCK` or `HTTPS_PROXY`, add `--pass-env NAME`; its value is shown on the

@@ -17,7 +17,7 @@ When you approve a command with "Yes, and don't ask again", Claude Code saves th
 in `.claude/settings.local.json`. If the command contained a password or token, so does the rule. In November
 2026 [Apiiro found](https://apiiro.com/blog/coding-agents-leaking-secrets-github-dont-ask-again) 1,122 public
 GitHub settings files holding real secrets. Database passwords (`PGPASSWORD=...`, `mysql -p...`) were the most
-common, followed by Supabase keys and tokens in `curl` headers. The
+common, followed by Supabase keys and API tokens. The
 [Hacker News thread](https://news.ycombinator.com/item?id=50407882) asked for deterministic rules over model
 judgement, and for secrets passed by reference instead of by value.
 
@@ -32,7 +32,7 @@ secret still gets typed into the conversation and run. Keyrelay adds three piece
 ## Quickstart (60 seconds)
 
 Needs Node.js 18+ and Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`, or
-`/usr/local/bin/python3` (the npm launcher doesn't use the Python on `PATH`).
+`/usr/local/bin/python3` (on macOS and Linux the npm launcher doesn't use the Python on `PATH`).
 
 ### 1. Check what's already saved
 
@@ -117,7 +117,8 @@ To use the hook without the plugin, add it to `.claude/settings.json` from a che
 
 ## Use with any coding agent
 
-Add this to your agent instructions:
+Tested with Claude Code. Any agent that can run a shell command, leave it waiting, and show you its
+output should work. Add this to your agent instructions:
 
 > When a command needs a credential, run it with `npx keyrelay run --env VARIABLE -- COMMAND` (or `--stdin` if the tool reads it from standard input) and show me the printed link. Leave the runner waiting while I enter the credential. For several credentials, repeat `--field NAME=Label`; the command receives them as one JSON object. The command gets a minimal environment; if it needs another variable, such as `SSH_AUTH_SOCK` or `HTTPS_PROXY`, add `--pass-env NAME`, which shows its value on the approval page. Never ask me to paste credentials into the conversation.
 
@@ -134,13 +135,14 @@ directory your account can write, and any variable added with `--pass-env NAME`
 ([details](docs/usage.md#the-commands-environment)).
 
 Standard-library Python plus a small npm launcher, no dependencies, no account. Multiple fields, sign-in flows,
-and a Tailscale broker for entering keys from your phone are in [Usage](docs/usage.md).
+and a Tailscale broker for entering keys from another device on your Tailnet (not yet tested from a phone)
+are in [Usage](docs/usage.md).
 
 ## Security
 
 Keyrelay keeps the secret out of the conversation, shell history, and command arguments. The broker accepts only
-its exact loopback `Host` and same-origin posts, each link works once and expires after five minutes, and any echo
-of the secret in the output is redacted. `keyrelay audit` and the guard make no network requests, write nothing, and print
+its exact loopback `Host` and same-origin posts, each link works once and expires after five minutes, and any exact copy of the
+secret in the output is replaced with `[REDACTED]`. `keyrelay audit` and the guard make no network requests, write nothing, and print
 only masked values. `audit` runs `git ls-files` (with `core.fsmonitor` off) to tell you whether a file is
 tracked.
 
@@ -170,7 +172,7 @@ From 0.1.6 to 0.2.0 ([changelog](CHANGELOG.md)):
   `TERM`, `TZ`, and the secret. Everything else, including `SSH_AUTH_SOCK`, `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`,
   `TMPDIR`, and tool settings such as `GH_HOST` or `AWS_PROFILE`, needs `--pass-env NAME`, which shows its value on
   the approval page.
-- **The npm launcher ignores the Python on `PATH`.** It uses the first Python 3.9+ at `/usr/bin/python3`,
+- **On macOS and Linux, the npm launcher ignores the Python on `PATH`.** It uses the first Python 3.9+ at `/usr/bin/python3`,
   `/opt/homebrew/bin/python3`, or `/usr/local/bin/python3`. Systems with Python only elsewhere, such as NixOS or a
   pyenv-only RHEL 8, need one installed at one of those paths, or run `python3 keyrelay.py` from a checkout.
 - **`serve` requires `--auth serve` or `--auth whois`.** 0.1.6 rejects `--auth`, so update

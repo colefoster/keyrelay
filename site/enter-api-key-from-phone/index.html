@@ -39,7 +39,7 @@
 <article class="doc">
   <p class="kicker t-sm">Guide · Tailscale handoff</p>
   <h1>Enter an API key from your phone over Tailscale</h1>
-  <p class="lead t-lg muted">A local Keyrelay link opens only on the computer running the command. When your agent runs on a desktop or home server and you're somewhere else, run a private Keyrelay broker on your Tailnet and type the key on your phone.</p>
+  <p class="lead t-lg muted">A local Keyrelay link opens only on the computer running the command. When your agent runs on a desktop or home server and you're somewhere else, run a private Keyrelay broker on your Tailnet and type the key on another device there. The phone flow has not been tested end to end yet.</p>
 
   <h2>Who this suits</h2>
   <div class="fit">
@@ -76,7 +76,7 @@ tailscale serve --bg http://127.0.0.1:8765</code></pre>
   <p>The broker listens on <code>127.0.0.1:8765</code> only. Tailscale Serve puts it on your Tailnet over HTTPS and tells it who is signed in.</p>
   <h3>2. Point the runner at it</h3>
   <pre><code>npx keyrelay run --url https://your-broker.your-tailnet.ts.net --env DEMO_TOKEN -- printenv DEMO_TOKEN</code></pre>
-  <p>Open the printed link on your phone, type a made-up value, and send it. The command runs on the agent's machine and prints <code>[REDACTED]</code>.</p>
+  <p>Open the printed link on another device on your Tailnet and send a made-up value. The phone flow has not been tested end to end yet; if your phone can't resolve ts.net names, check Tailscale's MagicDNS. The command runs on the agent's machine and prints <code>[REDACTED]</code>.</p>
   <h3>3. Tell your agent</h3>
   <p>Use the same instruction as local mode, with <code>--url https://your-broker.your-tailnet.ts.net</code> added to the command pattern.</p>
   <p>To keep the broker running on Linux, the repository ships a <a href="https://github.com/colefoster/keyrelay/blob/main/keyrelay.service">systemd unit</a>. The <a href="https://github.com/colefoster/keyrelay/blob/main/docs/usage.md">usage reference</a> has the install commands.</p>
