@@ -1,4 +1,4 @@
-"""--auth whois, the mode the nginx deployment runs, plus the service command lines as written.
+"""--auth whois behind a reverse proxy on the same host, plus the service command lines as written.
 
 A stub `tailscale` on PATH maps fake Tailnet addresses to fake example.com logins.
 """
@@ -20,16 +20,16 @@ import keyrelay
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "keyrelay.py")
-HOST = "key.colefoster.ca"
+HOST = "broker.example.com"
 OWNER_EMAIL, OTHER_EMAIL = "fake-owner@example.com", "fake-other@example.com"
 OWNER, OTHER = "100.64.0.10", "100.64.0.11"
 FAKE_SECRET = "FAKE-SECRET-123"
-# The ExecStart shape of the deployed unit, with a fake email; the port is filled in per test.
-LIVE_ARGS = ["serve", "--email", OWNER_EMAIL, "--port", "{port}", "--auth", "whois"]
+# A whois-mode service command line with fake values; the port is filled in per test.
+LIVE_ARGS = ["serve", "--email", OWNER_EMAIL, "--port", "{port}", "--auth", "whois", "--host", HOST]
 STUB = """#!/bin/sh
 [ "$1" = whois ] && [ "$2" = --json ] || exit 2
 case "$3" in
-  100.64.0.10) echo '{"UserProfile":{"LoginName":"fake-owner@example.com"}}' ;;
+  100.64.0.10|fd7a:115c:a1e0::10|::ffff:100.64.0.10|203.0.113.9) echo '{"UserProfile":{"LoginName":"fake-owner@example.com"}}' ;;
   100.64.0.11) echo '{"UserProfile":{"LoginName":"fake-other@example.com"}}' ;;
   *) exit 1 ;;
 esac
@@ -98,7 +98,7 @@ class Process:
 
 
 class LiveCommandTest(unittest.TestCase):
-    """The deployed command line starts, and the 20-case whois matrix passes against it."""
+    """A whois command line starts, and the 20-case whois matrix passes against it."""
 
     @classmethod
     def setUpClass(cls):
@@ -117,6 +117,12 @@ class LiveCommandTest(unittest.TestCase):
 
     def test_health_answers_for_owner(self):
         self.assertEqual(self.get("/health"), (200, '{"ok": true}'))
+
+    def test_only_ipv4_tailnet_addresses(self):
+        # The stub answers "owner" for these too; whois mode must refuse them before asking it.
+        for ip in ("fd7a:115c:a1e0::10", "::ffff:100.64.0.10"):
+            with self.subTest(ip=ip):
+                self.assertEqual(self.get("/health", ip=ip)[0], 403)
 
     def test_whois_matrix(self):
         cases = [
@@ -197,7 +203,7 @@ class ServiceFileTest(unittest.TestCase):
         argv = [sys.executable, SCRIPT] + argv[2:]
         argv[argv.index("--port") + 1] = str(port)
         auth = argv[argv.index("--auth") + 1]
-        host = argv[argv.index("--host") + 1] if "--host" in argv else HOST
+        host = argv[argv.index("--host") + 1]
         email = argv[argv.index("--email") + 1]
         self.assertTrue(email.endswith("@example.com"))
         _, env = stub_env()
@@ -214,15 +220,20 @@ class ServiceFileTest(unittest.TestCase):
         return subprocess.run([sys.executable, SCRIPT, "serve", "--port", str(free_port())] + list(extra),
                               capture_output=True, text=True, timeout=10)
 
-    def test_header_mode_must_be_explicit_and_needs_host(self):
+    def test_auth_mode_must_be_explicit_and_both_modes_need_host(self):
         self.assertEqual(self.run_serve("--email", OWNER_EMAIL, "--host", HOST).returncode, 2)
-        result = self.run_serve("--email", OWNER_EMAIL, "--auth", "serve")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("--host", result.stderr)
+        for auth in ("serve", "whois"):
+            with self.subTest(auth=auth):
+                result = self.run_serve("--email", OWNER_EMAIL, "--auth", auth)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--host", result.stderr)
+                result = self.run_serve("--email", OWNER_EMAIL, "--auth", auth, "--host", "  ")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("--host must not be empty", result.stderr)
 
     def test_empty_email_is_rejected(self):
         for email in ("", "  "):
-            result = self.run_serve("--email", email, "--auth", "whois")
+            result = self.run_serve("--email", email, "--auth", "whois", "--host", HOST)
             self.assertEqual(result.returncode, 1)
             self.assertIn("--email", result.stderr)
 

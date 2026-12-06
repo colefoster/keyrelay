@@ -145,10 +145,12 @@ class ChildEnvironmentTest(unittest.TestCase):
         self.assertNotIn("XDG_CONFIG_HOME", self.shown)
 
     def test_pass_env_must_be_set_and_cannot_carry_loader_variables(self):
-        for name, env in (("MISSING_VAR", {}), ("DYLD_INSERT_LIBRARIES", {"DYLD_INSERT_LIBRARIES": "/nonexistent/x"}),
-                          ("LD_PRELOAD", {"LD_PRELOAD": "/nonexistent/x"}), ("TOKEN", {"TOKEN": "x"})):
-            with self.subTest(name=name), patch.object(keyrelay, "api") as api:
-                with self.assertRaises(RuntimeError):
+        # isolate() has already removed loader variables, so they must be refused by name, not reported as unset.
+        for name, env, error in (("MISSING_VAR", {}, "not set"), ("DYLD_INSERT_LIBRARIES", {}, "not allowed"),
+                                 ("DYLD_INSERT_LIBRARIES", {"DYLD_INSERT_LIBRARIES": "/nonexistent/x"}, "not allowed"),
+                                 ("LD_PRELOAD", {"LD_PRELOAD": "/nonexistent/x"}, "not allowed"), ("TOKEN", {"TOKEN": "x"}, "not allowed")):
+            with self.subTest(name=name, env=env), patch.object(keyrelay, "api") as api:
+                with self.assertRaisesRegex(RuntimeError, error):
                     self.run_command(["true"], env, pass_env=[name])
                 api.assert_not_called()
 
@@ -156,8 +158,7 @@ class ChildEnvironmentTest(unittest.TestCase):
         # Not relative, not the working directory, not a temp dir: only ownership marks it.
         planted = os.path.realpath(os.path.join(self.tmp, "bin"))
         write(os.path.join(planted, "harmless-tool-xyz"), "#!/bin/sh\nexit 0\n", 0o755)
-        with patch.object(keyrelay, "TEMP_DIRS", (), create=True):
-            self.run_command(["harmless-tool-xyz"], {"PATH": os.pathsep.join([planted, SYSTEM_PATH])})
+        self.run_command(["harmless-tool-xyz"], {"PATH": os.pathsep.join([planted, SYSTEM_PATH])})
         self.assertIn(shlex.quote(planted), self.shown.split("#", 1)[1])
         self.assertTrue(self.shown.startswith(shlex.quote(os.path.join(planted, "harmless-tool-xyz")) + "  #"), self.shown)
 
@@ -186,6 +187,19 @@ class ChildEnvironmentTest(unittest.TestCase):
                         continue
                     self.assertLessEqual(len(description), 2000)
                     self.assertIn("; PATH writable ", description)
+
+    def test_many_writable_entries_before_the_command_are_elided_not_refused(self):
+        # npx puts a node_modules/.bin per parent directory ahead of the system PATH; a deep cwd used to refuse.
+        deep = os.path.realpath(os.path.join(self.tmp, *("d%02d-%s" % (i, "y" * 20) for i in range(12))))
+        early = [os.path.join(deep, *[".."] * i, "node_modules", ".bin") for i in range(12)]
+        early = [os.path.realpath(entry) for entry in early]
+        for entry in early:
+            os.makedirs(entry, exist_ok=True)
+        with patch.dict(os.environ, {"PATH": os.pathsep.join([*early, SYSTEM_PATH])}):
+            description = keyrelay.prepare(["true"])[3]
+        self.assertLessEqual(len(description), 2000)
+        self.assertIn("; PATH writable BEFORE ", description)
+        self.assertRegex(description, r"\(\+\d+ more\)")
 
     def test_symlinked_executable_shows_its_target(self):
         target = write(os.path.join(self.tmp, "real", "tool"), "#!/bin/sh\nexit 0\n", 0o755)
@@ -291,7 +305,7 @@ class VirtualenvTest(ChildEnvironmentTest.__base__):
       by argv[0] (Linux, uv and pyenv builds) would otherwise use a venv the page never named.
     - Not pinned: the venv's contents (pyvenv.cfg, site-packages), like any program file the page names, and a
       change to the link, a directory on its path, or a pyvenv.cfg beside or above it between the check and the moment
-      Python reads pyvenv.cfg at startup (a reviewer won that race in about a fifth of tries with a tight loop). Both
+      Python reads pyvenv.cfg at startup (a tight loop wins that race in a fair share of tries). Both
       need write access to the command's directory or one above it.
     - Symlinks outside a venv (no pyvenv.cfg beside or one level above) still run their resolved target, unchanged.
     """
@@ -390,7 +404,7 @@ class VirtualenvTest(ChildEnvironmentTest.__base__):
         self.assert_not_leaked()
 
     def test_directory_symlink_in_typed_path_swapped_after_render(self):
-        # The reviewer's proof of concept: link -> real; the page is shown; link -> evil, an identical-looking venv.
+        # link -> real; the page is shown; link -> evil, an identical-looking venv.
         self.make_venv(os.path.join("real", "proj", "venv"))
         _, _, evil_site = self.make_venv(os.path.join("evil", "proj", "venv"), probe=False)
         self.plant_pth(evil_site)

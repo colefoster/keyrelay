@@ -147,8 +147,9 @@ keyrelay serve --email you@example.com --auth whois --host your-broker.example.c
 
 The broker runs `tailscale whois` on the `X-Real-IP` address and accepts only `--email`. It never reads
 `Tailscale-User-Login` in this mode. The proxy must overwrite `X-Real-IP` with the connecting address, send a fixed
-`Host`, and listen only on the Tailnet. Without `--host`, whois mode expects `key.colefoster.ca`, the author's
-deployment. As in serve mode, any local process can connect over loopback and send its own `X-Real-IP`.
+`Host`, and listen only on the Tailnet's IPv4 address: whois mode accepts only addresses in `100.64.0.0/10`, so a
+client that connects over IPv6 is refused. As in serve mode, any local process can connect over loopback and send
+its own `X-Real-IP`.
 
 ### Run it as a service
 
@@ -162,7 +163,8 @@ test -e /etc/systemd/system/keyrelay.service || sudo install -m 644 keyrelay.ser
 sudo systemctl daemon-reload && sudo systemctl enable --now keyrelay.service
 ```
 
-To update the broker later, replace only `keyrelay.py` and restart the service.
+To update the broker later, replace `keyrelay.py`, check the unit's command line against the
+[changelog](../CHANGELOG.md) (0.2.0 requires `--auth`), and restart the service.
 
 ## Alternatives
 

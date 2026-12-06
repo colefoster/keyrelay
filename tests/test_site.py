@@ -118,6 +118,19 @@ class SiteTest(unittest.TestCase):
         for guide in GUIDES:
             self.assertEqual(parse(guide + "/index.html").inline, [], guide)
 
+    def test_line_count_claims_match_the_code(self):
+        root = os.path.dirname(SITE)
+        lines = 0
+        for name in ("keyrelay.py", "keyrelay_scan.py"):
+            with open(os.path.join(root, name), encoding="utf-8") as f:
+                lines += sum(1 for _ in f)
+        claims = []
+        for rel in self.pages:
+            claims += [int(n.replace(",", "")) for n in re.findall(r"(?:about |~)([\d,]+)(?:</dd>| lines)", parse(rel).raw)]
+        self.assertTrue(claims)
+        for claim in claims:
+            self.assertLessEqual(abs(claim - lines), 75, "site says about %d lines; the code has %d" % (claim, lines))
+
     def test_guides_leak_no_broker_details(self):
         for guide in GUIDES:
             raw = parse(guide + "/index.html").raw

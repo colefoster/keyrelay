@@ -71,7 +71,7 @@
   <p>A password manager CLI covers the case where the key is already in a vault: <code>op run</code> from 1Password, for example, resolves secret references when the command starts. A human handoff covers the case where it isn't.</p>
 
   <h2>Where Keyrelay fits</h2>
-  <p><a href="https://github.com/colefoster/keyrelay">Keyrelay</a> is a small, MIT-licensed tool that implements the human handoff. It's one standard-library Python file and a short npm launcher, it runs locally, and it needs no account.</p>
+  <p><a href="https://github.com/colefoster/keyrelay">Keyrelay</a> is a small, MIT-licensed tool that implements the human handoff. It's standard-library Python (two files) and a short npm launcher, it runs locally, and it needs no account.</p>
   <p>The agent runs the command through <code>keyrelay run</code>. Keyrelay starts a broker on <code>127.0.0.1</code>, prints a one-time link, and waits. You open the link, check the exact command that will receive the secret, type the value, and select <strong>Send once</strong>. Keyrelay runs that one command with the value as an environment variable (<code>--env NAME</code>) or on standard input (<code>--stdin</code>), then prints the command's output with any exact copy of the value replaced by <code>[REDACTED]</code>.</p>
   <p>Each link works once and expires after five minutes. The broker accepts only its exact loopback <code>Host</code> header and same-origin form posts. The value isn't put in command arguments or shell history, and it isn't set in the agent's shell afterward.</p>
   <h3>What it doesn't do</h3>
@@ -116,7 +116,7 @@ object. Never ask me to paste credentials into the conversation.</code></pre></l
   <h3>What if I already pasted a key into the chat?</h3>
   <p>Revoke it and issue a new one. Redacting the transcript later doesn't recall what was already sent to the model or written to local history.</p>
 
-  <p class="meta t-sm">Published 2026-11-02. Describes Keyrelay 0.1.6.</p>
+  <p class="meta t-sm">Published 2026-11-02. Describes Keyrelay 0.2.0.</p>
 
   <nav class="next" aria-label="More guides">
     <a href="/api-key-without-chat/"><b>Give your agent a key without chat</b><span>The local handoff step by step, with the agent instruction to copy.</span></a>
@@ -127,7 +127,7 @@ object. Never ask me to paste credentials into the conversation.</code></pre></l
 
 <footer>
   <div class="wrap foot t-sm">
-    <span>Keyrelay v0.1.6 · © 2026 Cole Foster</span>
+    <span>Keyrelay v0.2.0 · © 2026 Cole Foster</span>
     <nav aria-label="Footer">
       <a href="/">Home</a>
       <a href="https://github.com/colefoster/keyrelay">GitHub</a>

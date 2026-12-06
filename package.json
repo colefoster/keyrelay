@@ -1,13 +1,14 @@
 {
   "name": "keyrelay",
-  "version": "0.1.6",
-  "description": "Agent says not to paste your API key into chat? Give it a local credential handoff with Keyrelay.",
+  "version": "0.2.0",
+  "description": "Keep credentials out of your coding agent's chat and saved permission rules: one-time local handoff, a Claude Code guard hook, and an audit of saved secrets.",
   "bin": {
     "keyrelay": "bin/keyrelay.cjs"
   },
   "files": [
     "bin/keyrelay.cjs",
     "keyrelay.py",
+    "keyrelay_scan.py",
     "keyrelay.service"
   ],
   "engines": {
@@ -21,7 +22,12 @@
   "bugs": "https://github.com/colefoster/keyrelay/issues",
   "keywords": [
     "credentials",
+    "secrets",
+    "security",
     "coding-agents",
+    "claude-code",
+    "claude-code-plugin",
+    "claude-code-hooks",
     "tailscale",
     "cli"
   ],
