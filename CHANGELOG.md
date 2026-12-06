@@ -48,6 +48,12 @@ Breaking changes are listed first. See [Upgrading](README.md#upgrading).
 - The approval page counts down to its five-minute expiry. When the request expires, it clears and locks the form
   and says nothing was sent.
 
+### Repository
+
+- Source-only drafts (the Gmail drafts MCP server, the MCP URL-elicitation and Tailnet identity prototypes, and
+  their docs) moved from `integrations/`, `prototypes/` and `docs/` to `experimental/`. Neither the npm package
+  nor the plugin uses them. Update any local path that pointed at the old folders.
+
 ## 0.1.6
 
 Earlier releases are described in the git history.
