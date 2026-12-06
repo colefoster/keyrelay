@@ -31,7 +31,9 @@ secret still gets typed into the conversation and run. Keyrelay adds three piece
 
 ## Quickstart (60 seconds)
 
-Needs Node.js 18+ and Python 3.9+ in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`.
+Needs Node.js 18+ and Python 3.9+ in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (on macOS and Linux
+the npm launcher ignores the Python on `PATH`, so whoever sets `PATH` can't choose the interpreter that receives the
+secret; on Windows it uses `py -3`, `python3` or `python` from `PATH`).
 Python elsewhere (pyenv, asdf, Nix)? Run `python3 keyrelay.py` from a clone with the same arguments.
 
 ### 1. Check what's already saved
@@ -186,8 +188,8 @@ python3 -m unittest discover -s tests
 claude plugin validate --strict .
 ```
 
-When releasing, bump the `keyrelay@` version pinned in `skills/keyrelay/SKILL.md` and `skills/audit/SKILL.md`
-along with `package.json`.
+When releasing, bump the `keyrelay@` version pinned in `skills/keyrelay/SKILL.md`, `skills/audit/SKILL.md` and
+`hooks/guard_secrets.py` along with `package.json`.
 
 [`hooks/redact_secrets.py`](hooks/redact_secrets.py) is an older, separate draft that redacts credentials in
 prompts and tool output. It isn't part of the plugin. `python3 hooks/install.py` adds it to your Claude Code
