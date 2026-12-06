@@ -52,7 +52,7 @@ Breaking changes are listed first. See [Upgrading](README.md#upgrading).
 
 - Source-only drafts (the Gmail drafts MCP server, the MCP URL-elicitation and Tailnet identity prototypes, and
   their docs) moved from `integrations/`, `prototypes/` and `docs/` to `experimental/`. Neither the npm package
-  nor the plugin uses them. Update any local path that pointed at the old folders.
+  nor the plugin uses them. This matters only to a clone of the repository: no npm release shipped them.
 
 ## 0.1.6
 
