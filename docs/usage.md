@@ -2,6 +2,12 @@
 
 Reference for everything beyond the [README](../README.md) quickstart.
 
+## Which Python it uses
+
+On macOS and Linux the npm launcher uses the first Python 3.9+ at `/usr/bin/python3`, `/opt/homebrew/bin/python3`
+or `/usr/local/bin/python3`, and ignores `PATH`. On Windows it uses `py -3`, `python3` or `python` from `PATH`.
+With Python only elsewhere (pyenv, asdf, Nix), run `python3 keyrelay.py` from a clone with the same arguments.
+
 ## `--env NAME` or `--stdin`
 
 `--env NAME` sets the secret as an environment variable for the command. `--stdin` writes the secret, followed by

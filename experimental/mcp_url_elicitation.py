@@ -23,7 +23,7 @@ Client check, 2026-11-01 (fake value, local broker):
 Env: KEYRELAY_PROBE_LOG=path appends the client's initialize capabilities as JSON lines
 (never values). KEYRELAY_PROBE_TTL=seconds shortens the request lifetime for tests.
 
-Tailnet mode (docs/elicitation-identity.md): KEYRELAY_ELICIT_BIND=<this machine's 100.x address>
+Tailnet mode (experimental/elicitation-identity.md): KEYRELAY_ELICIT_BIND=<this machine's 100.x address>
 serves the form there instead of on 127.0.0.1, and only to a peer that `tailscale whois` attributes
 to a login in KEYRELAY_ELICIT_ALLOW_LOGINS (comma-separated, required) and a node StableID in
 KEYRELAY_ELICIT_ALLOW_NODES (comma-separated, required). The broker's own node is always refused, so open the link on

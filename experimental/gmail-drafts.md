@@ -6,7 +6,7 @@
 > bypassing the server entirely. The code can't fix that; the grant storage needs a decision (for example a separate
 > OS user or a Keyrelay-held grant the agent can't read) before this is installed.
 
-Agents get capabilities, not tokens. [`integrations/gmail_drafts/server.py`](../integrations/gmail_drafts/server.py)
+Agents get capabilities, not tokens. [`experimental/gmail_drafts/server.py`](gmail_drafts/server.py)
 is a local MCP server that holds a Google OAuth grant and gives an agent exactly two tools:
 
 - `gmail_create_draft(to, subject, body, cc?, bcc?)` creates a plain-text draft. It can't reply into an existing
@@ -74,7 +74,7 @@ npx keyrelay run --stdin \
   --field 'client_secret=OAuth client secret' \
   --field 'refresh_token=Refresh token' \
   --note 'Drafts-only Gmail: the grant is checked, then saved to a 0600 file.' \
-  -- python3 integrations/gmail_drafts/server.py store
+  -- python3 experimental/gmail_drafts/server.py store
 ```
 
 Open the link and enter the three values. The `store` step checks that the grant can mint an access token and that
@@ -93,7 +93,7 @@ Use the absolute path of your checkout. These snippets are examples; adapt them 
 Claude Code:
 
 ```sh
-claude mcp add gmail-drafts -- python3 /path/to/keyrelay/integrations/gmail_drafts/server.py serve
+claude mcp add gmail-drafts -- python3 /path/to/keyrelay/experimental/gmail_drafts/server.py serve
 ```
 
 or, in a project's `.mcp.json`:
@@ -103,7 +103,7 @@ or, in a project's `.mcp.json`:
   "mcpServers": {
     "gmail-drafts": {
       "command": "python3",
-      "args": ["/path/to/keyrelay/integrations/gmail_drafts/server.py", "serve"]
+      "args": ["/path/to/keyrelay/experimental/gmail_drafts/server.py", "serve"]
     }
   }
 }
@@ -114,7 +114,7 @@ Codex (`~/.codex/config.toml`):
 ```toml
 [mcp_servers.gmail-drafts]
 command = "python3"
-args = ["/path/to/keyrelay/integrations/gmail_drafts/server.py", "serve"]
+args = ["/path/to/keyrelay/experimental/gmail_drafts/server.py", "serve"]
 ```
 
 The server starts without a grant, so `tools/list` works before step 3. A tool call without a grant returns an

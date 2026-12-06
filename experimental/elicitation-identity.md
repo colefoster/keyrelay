@@ -1,6 +1,6 @@
 # Identity binding for the URL-elicitation form
 
-Status: prototype (`prototypes/mcp_url_elicitation.py`, `prototypes/tailnet_identity.py`). Fake values only.
+Status: prototype (`experimental/mcp_url_elicitation.py`, `experimental/tailnet_identity.py`). Fake values only.
 
 ## Problem
 

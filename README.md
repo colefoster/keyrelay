@@ -31,10 +31,8 @@ secret still gets typed into the conversation and run. Keyrelay adds three piece
 
 ## Quickstart (60 seconds)
 
-Needs Node.js 18+ and Python 3.9+ in `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (on macOS and Linux
-the npm launcher ignores the Python on `PATH`, so whoever sets `PATH` can't choose the interpreter that receives the
-secret; on Windows it uses `py -3`, `python3` or `python` from `PATH`).
-Python elsewhere (pyenv, asdf, Nix)? Run `python3 keyrelay.py` from a clone with the same arguments.
+Needs Node.js 18+ and Python 3.9+ at `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (the launcher ignores
+`PATH`; see [Security](#security)). For pyenv, asdf, Nix or Windows, see [Usage](docs/usage.md#which-python-it-uses).
 
 ### 1. Check what's already saved
 
@@ -163,6 +161,9 @@ tracked.
   file as a path to scan it.
 - **Your other devices on your Tailnet**, in Tailscale mode: any device signed in as you can open a pending link.
 
+On macOS and Linux the npm launcher ignores the Python on `PATH` and uses the first Python 3.9+ at a fixed
+system path, so whoever controls `PATH` can't choose the interpreter that receives the secret.
+
 Prefer scoped, short-lived credentials. Report vulnerabilities via [SECURITY.md](SECURITY.md).
 
 ## Upgrading
@@ -190,6 +191,10 @@ claude plugin validate --strict .
 
 When releasing, bump the `keyrelay@` version pinned in `skills/keyrelay/SKILL.md`, `skills/audit/SKILL.md` and
 `hooks/guard_secrets.py`, and the `version` in `.claude-plugin/plugin.json`, along with `package.json`. A test checks they match.
+
+[`experimental/`](experimental) holds prototypes that the npm package and the plugin do not use: a
+drafts-only Gmail MCP server (not ready to install; its notes say why) and an MCP URL-elicitation form bound to
+Tailscale identity.
 
 [`hooks/redact_secrets.py`](hooks/redact_secrets.py) is an older, separate draft that redacts credentials in
 prompts and tool output. It isn't part of the plugin. `python3 hooks/install.py` adds it to your Claude Code

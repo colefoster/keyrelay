@@ -9,12 +9,12 @@ the HTTP layer refuses every request that is not on ALLOWED, before any network 
   # once: hand the OAuth client and refresh token over through Keyrelay's form
   keyrelay run --stdin --field 'client_id=OAuth client ID' \
     --field 'client_secret=OAuth client secret' --field 'refresh_token=Refresh token' \
-    -- python3 integrations/gmail_drafts/server.py store
+    -- python3 experimental/gmail_drafts/server.py store
 
   # then: register this as a stdio MCP server
-  python3 integrations/gmail_drafts/server.py serve
+  python3 experimental/gmail_drafts/server.py serve
 
-Standard library only, Python 3.9+, POSIX only (macOS, Linux). See docs/gmail-drafts.md.
+Standard library only, Python 3.9+, POSIX only (macOS, Linux). See experimental/gmail-drafts.md.
 """
 
 import argparse
@@ -431,7 +431,7 @@ def lazy_gmail(path, transport=None):
                 with open(path, encoding="utf-8") as f:
                     creds = json.load(f)
             except (OSError, ValueError):
-                raise GmailError("cannot read the credentials file; run the store step in docs/gmail-drafts.md") from None
+                raise GmailError("cannot read the credentials file; run the store step in experimental/gmail-drafts.md") from None
             if not isinstance(creds, dict):
                 raise GmailError("credentials file is not a JSON object")
             gmail = Gmail(creds, transport)

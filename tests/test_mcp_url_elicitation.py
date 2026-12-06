@@ -1,4 +1,4 @@
-"""Drives prototypes/mcp_url_elicitation.py as a scripted MCP client. Fake values only."""
+"""Drives experimental/mcp_url_elicitation.py as a scripted MCP client. Fake values only."""
 
 import json
 import os
@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROBE = ROOT / "prototypes" / "mcp_url_elicitation.py"
+PROBE = ROOT / "experimental" / "mcp_url_elicitation.py"
 URL_CAPS = {"elicitation": {"form": {}, "url": {}}}
 
 

@@ -1,4 +1,4 @@
-"""Tailnet identity binding for the URL-elicitation form. See docs/elicitation-identity.md.
+"""Tailnet identity binding for the URL-elicitation form. See experimental/elicitation-identity.md.
 
 The form server binds to this machine's Tailscale address. Every request is attributed to a
 Tailscale identity by looking up the TCP peer with `tailscale whois`, never from headers the

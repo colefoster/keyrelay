@@ -16,11 +16,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from integrations.gmail_drafts import server as gd
+from experimental.gmail_drafts import server as gd
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "integrations" / "gmail_drafts" / "server.py"
+SCRIPT = ROOT / "experimental" / "gmail_drafts" / "server.py"
 SENTINELS = {
     "client_id": "SENTINEL-client-id-7f3a.apps.googleusercontent.com",
     "client_secret": "SENTINEL-client-secret-91c2",
