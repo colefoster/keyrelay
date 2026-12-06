@@ -189,7 +189,7 @@ claude plugin validate --strict .
 ```
 
 When releasing, bump the `keyrelay@` version pinned in `skills/keyrelay/SKILL.md`, `skills/audit/SKILL.md` and
-`hooks/guard_secrets.py` along with `package.json`.
+`hooks/guard_secrets.py`, and the `version` in `.claude-plugin/plugin.json`, along with `package.json`. A test checks they match.
 
 [`hooks/redact_secrets.py`](hooks/redact_secrets.py) is an older, separate draft that redacts credentials in
 prompts and tool output. It isn't part of the plugin. `python3 hooks/install.py` adds it to your Claude Code

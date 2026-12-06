@@ -274,6 +274,8 @@ class GuardHookTest(unittest.TestCase):
                 self.assertTrue(pins)
                 self.assertEqual(set(pins), {version})
                 self.assertNotIn("npx keyrelay@", path.read_text())
+        plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
+        self.assertEqual(plugin["version"], version)
 
     def test_other_tools_and_events_pass(self):
         _, command, _ = leaky()[0]
